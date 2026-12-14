@@ -7,6 +7,7 @@
 #include <functional>
 #include <future>
 #endif
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
@@ -34,6 +35,11 @@ class AppController {
 public:
     AppController();
     ~AppController();
+
+    // Status line commands run without starting the desktop runtime.
+    static std::string
+    captureClaudeStatusLine(const std::string& input,
+                            std::chrono::system_clock::time_point captured = std::chrono::system_clock::now());
 
     // Initialize the application
     bool init(bool launchInBackground = false);

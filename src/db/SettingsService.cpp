@@ -22,16 +22,17 @@ SettingsService::SettingsService(StorageService& storage) : storage_(storage) {
 
 SettingsService::~SettingsService() = default;
 
-std::optional<bool> SettingsService::getBool(const std::string& key) const {
+std::optional<bool> SettingsService::getBool(const std::string& key, std::optional<bool> missing) const {
     auto result = storage_.execute(
         "SELECT value FROM settings WHERE key = ?",
         {key}
     );
 
-    if (result.success() && result.rowCount() > 0) {
-        return stringToBool(result.getString(0, 0));
-    }
-    return std::nullopt;
+    if (!result.success())
+        return std::nullopt;
+    if (result.rowCount() == 0)
+        return missing;
+    return stringToBool(result.getString(0, 0));
 }
 
 bool SettingsService::setBool(const std::string& key, bool value) {

@@ -785,3 +785,20 @@ TEST_CASE("OpenAI Codex token-usage throughput computes expected rates from know
     REQUIRE((totalTokenRate / pairCount) == Catch::Approx(150.0));
     REQUIRE((totalPromptRate / pairCount) == Catch::Approx(1.0));
 }
+
+TEST_CASE("Codex keeps the account allowance when other limits arrive later", "[openai][quota][codex]") {
+    TempFixtureDirectory home;
+    ScopedEnvironmentVariable codexHome("CODEX_HOME", home.path().string());
+    home.makeFile(
+        "sessions/rollout-mixed.jsonl",
+        R"json({"timestamp":"2026-01-01T01:00:00Z","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":17,"window_minutes":300,"resets_at":1767247200},"secondary":null}}}
+{"timestamp":"2026-01-01T02:00:00Z","payload":{"type":"token_count","rate_limits":{"limit_id":"model-only","primary":{"used_percent":99,"window_minutes":300,"resets_at":1767247200},"secondary":null}}}
+{"timestamp":"2026-01-01T03:00:00Z","payload":{"type":"token_count","rate_limits":{"primary":null,"secondary":null}}})json");
+    home.makeFile(
+        "sessions/rollout-other.jsonl",
+        R"json({"timestamp":"2026-01-01T04:00:00Z","rateLimits":{"limitId":"other","primary":{"usedPercent":75,"windowDurationMins":300,"resetsAt":1767247200},"secondary":null}})json");
+    const auto quota = OpenAIAdapter().fetchQuota();
+    REQUIRE(quota.success);
+    CHECK(quota.remaining == 83);
+    CHECK(quota.windowEnd == 1767247200);
+}

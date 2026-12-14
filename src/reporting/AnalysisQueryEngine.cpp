@@ -665,12 +665,9 @@ void applyProviderSurface(SourceFlags& flags, const std::string& providerSurface
         return;
     }
 
-    if (value == "openai_subscription_local" ||
-        value == "openai_subscription_codex_local" ||
-        value == "claude_code_local_stats" ||
-        value == "kimi_code_local" ||
-        value == "kimi_local_runtime" ||
-        value == "kimi_local_activity") {
+    if (value == "openai_subscription_local" || value == "openai_subscription_codex_local" ||
+        value == "claude_code_local_stats" || value == "claude_subscription_statusline" || value == "kimi_code_local" ||
+        value == "kimi_local_runtime" || value == "kimi_local_activity") {
         flags.local = true;
         return;
     }

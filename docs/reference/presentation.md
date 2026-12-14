@@ -2,13 +2,15 @@
 
 ## Dashboard and tray
 
+When tracking is off, choose a provider to open its settings or import an extracted ChatGPT history file. Opening settings leaves all tracking choices unchanged.
+
 **Overview** starts with subscription quota for all enabled accounts. Each row shows the percentage remaining for each available window, its local reset time, and when the quota reading was last updated. Paired windows have separate tracks. Stale and offline accounts keep their last known values alongside their current status. If a provider gives no usable reading, its row says **Quota unavailable**. For Kimi, this includes enabling tracking without quota credentials. Hover over a row for provenance, confidence, and supporting counts.
 
-The **History** button opens or brings forward the dedicated Analysis window. **Settings** opens provider and application preferences. Both stay available while scrolling. **Provider Details** shows used percentages, supporting quota counts, and source information. Selecting a row remembers the account in that table. Use Left and Right to switch views when the tabs have focus. The tray stays available while the dashboard is closed and carries runtime status and offline actions.
+The **History** button opens or brings forward the History window. **Settings** opens provider and application preferences. Both stay available while scrolling. **Provider Details** shows used percentages, supporting quota counts, and source information. Selecting a row remembers the account in that table. Use Left and Right to switch views when the tabs have focus. The tray stays available while the dashboard is closed and carries runtime status and offline actions.
 
-Recorded activity, recovery and scheduled export status, and the Codex charts are below the quota rows. Recorded activity uses observed counts and durations. The **Today (UTC)** row starts at midnight UTC. Scroll with the wheel, scrollbar, or Page Up and Page Down. The OpenAI and HICAP model charts sit side by side when the window is wide enough and stack at narrower sizes. Hover over a chart point for its exact value and time. Model markers match the legend in regular and Windows contrast themes.
+Recorded activity, recovery and scheduled export status, and the Codex charts are below the quota rows. Activity appears when a window has recorded sessions or requests. Only charts with data appear. A single model chart uses the full available width. Recorded activity uses observed counts and durations. The **Today (UTC)** row starts at midnight UTC. Scroll with the wheel, scrollbar, or Page Up and Page Down. The OpenAI and HICAP model charts sit side by side when the window is wide enough and stack at narrower sizes. Hover over a chart point for its exact value and time. Model markers match the legend in regular and Windows contrast themes.
 
-**File** contains Settings, **Import OpenAI Export…**, **Export HTML Report…**, and Exit. **Help** contains View Help and About JiStats.
+**File** contains Settings, **Import ChatGPT history…**, **Export HTML Report…**, and Exit. **Help** contains View Help and About JiStats.
 
 The Dashboard, Settings, and Analysis share a light neutral panel. Each tab uses its native outline, with a white face and amber accent for the selected tab. Editable fields, tables, and chart canvases use the Windows data-surface colors. When a Windows contrast theme is active, the panels and tabs use system colors.
 

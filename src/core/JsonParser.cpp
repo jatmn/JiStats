@@ -117,7 +117,7 @@ bool JsonParser::parse(const std::string& json, JsonValue& result) {
     if (!skipWhitespace(json, pos)) {
         return false;
     }
-    if (!parseValue(json, pos, result)) {
+    if (!parseValue(json, pos, result, 0)) {
         return false;
     }
     skipWhitespace(json, pos);
@@ -125,7 +125,7 @@ bool JsonParser::parse(const std::string& json, JsonValue& result) {
 }
 
 /* static */
-bool JsonParser::parseValue(const std::string& json, size_t& pos, JsonValue& result) {
+bool JsonParser::parseValue(const std::string& json, size_t& pos, JsonValue& result, unsigned depth) {
     skipWhitespace(json, pos);
     if (pos >= json.size()) {
         return false;
@@ -133,9 +133,9 @@ bool JsonParser::parseValue(const std::string& json, size_t& pos, JsonValue& res
 
     char c = json[pos];
     if (c == '{') {
-        return parseObject(json, pos, result);
+        return depth < 64 && parseObject(json, pos, result, depth + 1);
     } else if (c == '[') {
-        return parseArray(json, pos, result);
+        return depth < 64 && parseArray(json, pos, result, depth + 1);
     } else if (c == '"') {
         std::string str;
         if (!parseString(json, pos, str)) {
@@ -248,7 +248,7 @@ bool JsonParser::parseNumber(const std::string& json, size_t& pos, JsonValue& re
 }
 
 /* static */
-bool JsonParser::parseObject(const std::string& json, size_t& pos, JsonValue& result) {
+bool JsonParser::parseObject(const std::string& json, size_t& pos, JsonValue& result, unsigned depth) {
     if (pos >= json.size() || json[pos] != '{') {
         return false;
     }
@@ -281,7 +281,7 @@ bool JsonParser::parseObject(const std::string& json, size_t& pos, JsonValue& re
         pos++; // skip colon
 
         JsonValue value;
-        if (!parseValue(json, pos, value)) {
+        if (!parseValue(json, pos, value, depth)) {
             return false;
         }
 
@@ -300,7 +300,7 @@ bool JsonParser::parseObject(const std::string& json, size_t& pos, JsonValue& re
 }
 
 /* static */
-bool JsonParser::parseArray(const std::string& json, size_t& pos, JsonValue& result) {
+bool JsonParser::parseArray(const std::string& json, size_t& pos, JsonValue& result, unsigned depth) {
     if (pos >= json.size() || json[pos] != '[') {
         return false;
     }
@@ -316,7 +316,7 @@ bool JsonParser::parseArray(const std::string& json, size_t& pos, JsonValue& res
 
     while (true) {
         JsonValue value;
-        if (!parseValue(json, pos, value)) {
+        if (!parseValue(json, pos, value, depth)) {
             return false;
         }
         result.getArray().push_back(std::move(value));

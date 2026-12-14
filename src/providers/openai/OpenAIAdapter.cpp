@@ -215,11 +215,7 @@ bool tryParseCodexRateLimitBucket(
     const char* bucketKey,
     CodexRateLimitBucket& bucket) {
     const JsonValue* bucketValue = object.getMember(bucketKey);
-    if (!bucketValue) {
-        return false;
-    }
-
-    if (bucketValue->isNull()) {
+    if (!bucketValue || bucketValue->isNull()) {
         bucket = {};
         bucket.bucketKey = bucketKey;
         return true;
@@ -247,13 +243,10 @@ bool tryParseCodexRateLimitBucket(
         resetsAtValue = bucketValue->getMember("resets_at");
     }
 
-    if (!usedPercentValue || !tryGetFiniteNumber(*usedPercentValue, usedPercent) ||
-        usedPercent > 100 ||
-        usedPercent < 0.0 ||
-        !windowDurationValue || !tryGetIntegralNumber(*windowDurationValue, windowDurationMins) ||
-        windowDurationMins <= 0 ||
-        !resetsAtValue || !tryGetIntegralNumber(*resetsAtValue, resetsAt) ||
-        resetsAt <= 0) {
+    if (!usedPercentValue || !tryGetFiniteNumber(*usedPercentValue, usedPercent) || usedPercent > 100 ||
+        usedPercent < 0.0 || !windowDurationValue || !tryGetIntegralNumber(*windowDurationValue, windowDurationMins) ||
+        windowDurationMins <= 0 || windowDurationMins > std::numeric_limits<int>::max() || !resetsAtValue ||
+        !tryGetIntegralNumber(*resetsAtValue, resetsAt) || resetsAt <= 0) {
         return false;
     }
 
@@ -370,13 +363,20 @@ bool tryParseCodexRateLimitSnapshot(const JsonValue& rateLimitsObject, const std
         return false;
     }
 
-    const JsonValue* limitId = rateLimitsObject.getMember("limit_id");
-    if (limitId) {
-        if (!limitId->isString()) {
-            snapshot.error = "Codex rate-limit fixture has an invalid limit_id";
+    // Model-specific limits share the event stream with the account allowance.
+    for (const auto key : {"limit_id", "limitId"}) {
+        const auto* id = rateLimitsObject.getMember(key);
+        if (!id || id->isNull())
+            continue;
+        if (!id->isString() || (!id->getString().empty() && id->getString() != "codex")) {
+            snapshot.error = "Not a Codex account rate limit";
             return false;
         }
-        snapshot.limitId = limitId->getString();
+        snapshot.limitId = id->getString();
+    }
+    if (!snapshot.primary.present && !snapshot.secondary.present) {
+        snapshot.error = "No Codex account windows reported";
+        return false;
     }
 
     const JsonValue* planType = rateLimitsObject.getMember("plan_type");
@@ -579,7 +579,16 @@ bool tryMapCodexSnapshotToQuotaResponse(
     response.used = usedPercent;
     response.limit = 100;
     response.remaining = response.limit - response.used;
-    response.windowType = bucket->windowDurationMinutes == (7 * 24 * 60) ? "weekly" : "interval";
+    const auto windowType = [](int minutes) {
+        if (minutes >= 30 * 24 * 60)
+            return "monthly";
+        if (minutes == 7 * 24 * 60)
+            return "weekly";
+        if (minutes == 24 * 60)
+            return "daily";
+        return "interval";
+    };
+    response.windowType = windowType(bucket->windowDurationMinutes);
     if (snapshot.primary.present && snapshot.secondary.present) {
         const long long secondaryUsedPercent = std::clamp<long long>(
             static_cast<long long>(std::llround(snapshot.secondary.usedPercent)),
@@ -594,8 +603,7 @@ bool tryMapCodexSnapshotToQuotaResponse(
         response.secondaryUsed = secondaryUsedPercent;
         response.secondaryLimit = 100;
         response.secondaryRemaining = response.secondaryLimit - response.secondaryUsed;
-        response.secondaryWindowType =
-            snapshot.secondary.windowDurationMinutes >= (24 * 60) ? "weekly" : "interval";
+        response.secondaryWindowType = windowType(snapshot.secondary.windowDurationMinutes);
     }
     response.providerSurface = "openai_subscription_codex_local";
     response.rawResponse = snapshot.rawResponse;
@@ -734,34 +742,16 @@ CodexRateLimitSnapshot readRolloutQuota(const std::string& filePath, std::option
         return snapshot;
     }
 
-    std::stringstream buffer;
-    buffer << in.rdbuf();
-    const std::string content = buffer.str();
-    if (!buffer.bad()) {
-        bytesRead = content.size();
-    }
-
-    JsonValue root;
-    if (JsonParser::parse(content, root)) {
-        const JsonValue* rateLimitsObject = nullptr;
-        std::string sourceType;
-        if (tryExtractCodexRateLimitObject(root, rateLimitsObject, sourceType)) {
-            const std::time_t eventTime = tryExtractCodexEventTimestamp(root, &snapshot.eventSubsecondNs);
-            tryParseCodexRateLimitSnapshot(*rateLimitsObject, sourceType, filePath, eventTime, snapshot);
-            if (snapshot.success) {
-                return snapshot;
-            }
-        }
-    }
-
+    // Live rollouts are JSONL. Only the standalone fixture reader also accepts pretty-printed JSON.
     CodexRateLimitSnapshot latestSnapshot;
-    std::istringstream lines(content);
     std::string line;
-    while (std::getline(lines, line)) {
-        if (line.empty()) {
+    std::size_t consumed = 0;
+    while (std::getline(in, line)) {
+        consumed += line.size() + (in.eof() ? 0 : 1);
+        if (line.find("rate_limits") == std::string::npos && line.find("rateLimits") == std::string::npos &&
+            line.find("\\u") == std::string::npos) {
             continue;
         }
-
         JsonValue lineRoot;
         if (!JsonParser::parse(line, lineRoot)) {
             continue;
@@ -785,6 +775,9 @@ CodexRateLimitSnapshot readRolloutQuota(const std::string& filePath, std::option
         }
     }
 
+    if (in.eof() && !in.bad()) {
+        bytesRead = consumed;
+    }
     if (latestSnapshot.success) {
         return latestSnapshot;
     }
@@ -905,7 +898,20 @@ CodexRateLimitSnapshot readLatestRolloutQuota(const std::string& directoryPath, 
 
 CodexRateLimitSnapshot OpenAIAdapter::parseCodexRateLimitFixtureFile(const std::string& filePath) {
     std::optional<std::size_t> bytesRead;
-    return readRolloutQuota(filePath, bytesRead);
+    auto snapshot = readRolloutQuota(filePath, bytesRead);
+    if (!snapshot.success && bytesRead) {
+        std::ifstream input(filePath, std::ios::binary);
+        const std::string content{std::istreambuf_iterator<char>(input), {}};
+        JsonValue root;
+        const JsonValue* limits = nullptr;
+        std::string source;
+        if (JsonParser::parse(content, root) && tryExtractCodexRateLimitObject(root, limits, source)) {
+            snapshot = {};
+            const auto eventTime = tryExtractCodexEventTimestamp(root, &snapshot.eventSubsecondNs);
+            tryParseCodexRateLimitSnapshot(*limits, source, filePath, eventTime, snapshot);
+        }
+    }
+    return snapshot;
 }
 
 CodexRateLimitSnapshot

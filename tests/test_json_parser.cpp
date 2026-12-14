@@ -382,3 +382,10 @@ TEST_CASE("JsonParser parses large number", "[json]") {
     REQUIRE(result.isNumber());
     REQUIRE(result.getNumber() == 123456789012345.0);
 }
+
+TEST_CASE("JsonParser bounds nested containers even in ignored fields", "[json]") {
+    JsonValue value;
+    CHECK(JsonParser::parse(std::string(64, '[') + "0" + std::string(64, ']'), value));
+    CHECK_FALSE(JsonParser::parse(R"({"other":)" + std::string(64, '[') + "0" + std::string(64, ']') + "}", value));
+    CHECK_FALSE(JsonParser::parse(std::string(30000, '[') + std::string(30000, ']'), value));
+}

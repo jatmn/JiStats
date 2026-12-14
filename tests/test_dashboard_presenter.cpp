@@ -287,7 +287,7 @@ TEST_CASE("DashboardPresenter normalizes dashboard shell labels and quota header
     presenter.updateViewModel(makeQuotaViewModel());
 
     const auto summaries = presenter.getUsageProgressSummariesForTesting();
-    const auto openaiSummary = findSummary(summaries, "OpenAI Subscription");
+    const auto openaiSummary = findSummary(summaries, "ChatGPT / Codex");
     REQUIRE(openaiSummary.has_value());
     CHECK(openaiSummary->percentage == 75);
     CHECK(openaiSummary->secondaryPercentage == 62);
@@ -319,17 +319,15 @@ TEST_CASE("DashboardPresenter normalizes dashboard shell labels and quota header
     CHECK(fieldValues[1] == "Backfilled windows in 1 provider");
     CHECK(fieldValues[2] == "Every 60 mins");
 
-    const std::vector<std::string> expectedUsedValues = {
-        "25%",
-        "80%"
-    };
+    const std::vector<std::string> expectedUsedValues = {"25%", "38%", "80%"};
     CHECK(presenter.getProviderQuotaUsedValuesForTesting() == expectedUsedValues);
-    CHECK(presenter.getProviderQuotaLimitValuesForTesting() == std::vector<std::string>{"100%", "1,000"});
-    CHECK(presenter.getProviderQuotaRemainingValuesForTesting() == std::vector<std::string>{"75%", "200"});
+    CHECK(presenter.getProviderQuotaLimitValuesForTesting() == std::vector<std::string>{"100%", "100%", "1,000"});
+    CHECK(presenter.getProviderQuotaRemainingValuesForTesting() == std::vector<std::string>{"75%", "62%", "200"});
     const auto lastSyncValues = presenter.getProviderQuotaLastSyncValuesForTesting();
-    REQUIRE(lastSyncValues.size() == 2);
+    REQUIRE(lastSyncValues.size() == 3);
     CHECK(lastSyncValues[0].find("(Local)") != std::string::npos);
-    CHECK(lastSyncValues[1].find("(API)") != std::string::npos);
+    CHECK(lastSyncValues[1].find("(Local)") != std::string::npos);
+    CHECK(lastSyncValues[2].find("(API)") != std::string::npos);
 
     const std::vector<std::string> expectedHeaders = {
         "Provider",
@@ -763,8 +761,8 @@ TEST_CASE("DashboardPresenter handles native close safely", "[dashboard_presente
     REQUIRE(waitForCondition([&presenter]() {
         return presenter.isShellDialogOpenForTesting(DashboardShellDialog::Preferences);
     }));
-    const std::vector<std::string> expectedPreferenceTabs = {"General",   "OpenAI",    "MiniMax",      "Claude Code",
-                                                             "Kilo Code", "Kimi Code", "Grok / Cursor"};
+    const std::vector<std::string> expectedPreferenceTabs = {"General",     "OpenAI",    "MiniMax",
+                                                             "Claude Code", "Kimi Code", "Grok / Cursor"};
     CHECK(presenter.getPreferencesTabLabelsForTesting() == expectedPreferenceTabs);
     REQUIRE(presenter.dispatchShellCommandForTesting(DashboardShellCommand::HelpAbout));
     REQUIRE(waitForCondition([&presenter]() {
@@ -954,15 +952,18 @@ TEST_CASE("DashboardPresenter keeps all enabled quota accounts in Overview after
     REQUIRE(dashboard != nullptr);
     const HWND viewport = FindWindowExW(dashboard, nullptr, L"JiStatsDashboardViewport", nullptr);
     REQUIRE(viewport != nullptr);
-    const HWND quotaSection = FindWindowExW(viewport, nullptr, L"STATIC", L"Subscription quota");
+    HWND quotaSection = nullptr;
+    REQUIRE(waitForCondition([&] {
+        quotaSection = FindWindowExW(viewport, nullptr, L"STATIC", L"Subscription quota");
+        return quotaSection != nullptr;
+    }));
     const HWND activitySection = FindWindowExW(viewport, nullptr, L"STATIC", L"Recorded activity");
     const HWND statusSection = FindWindowExW(viewport, nullptr, L"STATIC", L"System status");
-    REQUIRE(quotaSection != nullptr);
     REQUIRE(activitySection != nullptr);
     REQUIRE(statusSection != nullptr);
     REQUIRE(waitForCondition([&]() {
         return IsWindowVisible(activitySection) &&
-               FindWindowExW(viewport, nullptr, L"STATIC", L"OpenAI Subscription / openai.extra-2") != nullptr;
+               FindWindowExW(viewport, nullptr, L"STATIC", L"ChatGPT / Codex / openai.extra-2") != nullptr;
     }));
 
     RECT quotaBounds{};
@@ -976,14 +977,14 @@ TEST_CASE("DashboardPresenter keeps all enabled quota accounts in Overview after
 
     SendMessageW(viewport, WM_VSCROLL, SB_BOTTOM, 0);
     CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"Quota unavailable") != nullptr);
-    CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"OpenAI Subscription / openai.disabled") == nullptr);
+    CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"ChatGPT / Codex / openai.disabled") == nullptr);
 
     const auto summaries = presenter.getUsageProgressSummariesForTesting();
     REQUIRE(summaries.size() == 7);
-    const auto selected = findSummary(summaries, "OpenAI Subscription / acct-openai-secondary");
+    const auto selected = findSummary(summaries, "ChatGPT / Codex / acct-openai-secondary");
     REQUIRE(selected.has_value());
     CHECK(selected->percentage == 20);
-    const auto last = findSummary(summaries, "OpenAI Subscription / openai.extra-2");
+    const auto last = findSummary(summaries, "ChatGPT / Codex / openai.extra-2");
     REQUIRE(last.has_value());
     CHECK(last->badge == "Primary window: 39% remaining");
     CHECK(last->secondaryBadge == "Secondary window: 65% remaining");
@@ -1338,6 +1339,14 @@ TEST_CASE("DashboardPresenter scrolls to the final chart after a native resize",
     REQUIRE(openAi != nullptr);
     REQUIRE(hicap != nullptr);
 
+    auto model = makeQuotaViewModel();
+    model.analysis.codexThroughput.hasData = true;
+    for (auto* chart : {&model.analysis.openAiCodexModelUsage, &model.analysis.hicapCodexModelUsage}) {
+        chart->hasData = true;
+        chart->series.push_back({"test", 1, {{1700000000, 1}}});
+    }
+    presenter.updateViewModel(model);
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(hicap) && IsWindowVisible(openAi); }));
     RECT viewportBounds{};
     RECT openAiBounds{};
     RECT hicapBounds{};
@@ -1757,4 +1766,31 @@ TEST_CASE("DashboardPresenter rejects a second manual HTML export request withou
     }));
 
     presenter.shutdown();
+}
+
+TEST_CASE("Dashboard setup opens provider settings without enabling collection", "[dashboard_presenter][setup]") {
+    DashboardPresenter presenter;
+    REQUIRE(presenter.init());
+    const HWND dashboard = FindWindowW(L"JiStatsDashboardWindow", nullptr);
+    REQUIRE(dashboard);
+    const HWND viewport = FindWindowExW(dashboard, nullptr, L"JiStatsDashboardViewport", nullptr);
+    REQUIRE(viewport);
+    const HWND chart = FindWindowExW(viewport, nullptr, L"JistatsCodexChart", nullptr);
+    REQUIRE(chart);
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(dashboard); }));
+    CHECK_FALSE(IsWindowVisible(chart));
+    const HWND kimi = FindWindowExW(viewport, nullptr, L"Button", L"Kimi Code");
+    REQUIRE(kimi);
+    REQUIRE(IsWindowVisible(kimi));
+    SendMessageW(kimi, BM_CLICK, 0, 0);
+    const HWND settings = FindWindowW(L"JiStatsPreferencesWindow", nullptr);
+    REQUIRE(settings);
+    CHECK(IsWindowVisible(GetDlgItem(settingsPage(settings), 1117)));
+    CHECK_FALSE(presenter.getViewModel().preferences.kimiCodeEnabled);
+    auto model = makeQuotaViewModel();
+    model.analysis.codexThroughput.hasData = true;
+    presenter.updateViewModel(model);
+    REQUIRE(waitForCondition([&] { return !IsWindowVisible(kimi) && IsWindowVisible(chart); }));
+    presenter.updateViewModel({});
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(kimi) && !IsWindowVisible(chart); }));
 }

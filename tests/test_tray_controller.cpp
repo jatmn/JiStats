@@ -2,8 +2,10 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <windows.h>
 #include <algorithm>
 #include <array>
+#include <future>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -335,4 +337,69 @@ TEST_CASE("TrayController shutdown removes the icon before stopping the message 
         CHECK(std::find(operations.begin(), operations.end(),
                         TrayController::TestOperation::StopMessagePump) != operations.end());
     }
+}
+
+TEST_CASE("TrayController restores only a visible icon after taskbar recreation", "[tray][recovery]") {
+    using Op = TrayController::TestOperation;
+    std::vector<std::pair<TrayStatus, std::string>> added;
+    ScopedTrayTestHandler handler(
+        [&](Op op, TrayStatus status, const std::string& tip, std::string&) -> std::optional<bool> {
+            if (op == Op::CreateMessageWindow)
+                return std::nullopt;
+            if (op == Op::AddTrayIcon) {
+                added.emplace_back(status, tip);
+                return added.size() != 2;
+            }
+            return true;
+        });
+    TrayController tray;
+    REQUIRE(tray.init());
+    const auto window = FindWindowW(L"JiStatsTrayMessageClass", L"JiStatsTray");
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    REQUIRE(process == GetCurrentProcessId());
+    const UINT created = RegisterWindowMessageW(L"TaskbarCreated");
+    REQUIRE(created != 0);
+    tray.setState(TrayStatus::Offline, "Last known quota");
+    SendMessageW(window, created, 0, 0);
+    REQUIRE(added.size() == 2);
+    CHECK(added.back().first == TrayStatus::Offline);
+    CHECK(added.back().second == "Last known quota");
+    CHECK(tray.isAvailable());
+    tray.setState(TrayStatus::Syncing, "Fresh quota");
+    SendMessageW(window, created, 0, 0);
+    REQUIRE(added.size() == 3);
+    CHECK(added.back().second == "Fresh quota");
+    tray.hideIcon();
+    SendMessageW(window, created, 0, 0);
+    CHECK(added.size() == 3);
+    CHECK_FALSE(tray.isAvailable());
+}
+
+TEST_CASE("Tray menu reads the current status during a shell update", "[tray][recovery]") {
+    using Op = TrayController::TestOperation;
+    std::promise<void> updating;
+    std::promise<TrayStatus> shown;
+    auto menu = shown.get_future();
+    bool responsive = false;
+    ScopedTrayTestHandler handler(
+        [&](Op op, TrayStatus status, const std::string&, std::string&) -> std::optional<bool> {
+            if (op == Op::CreateMessageWindow)
+                return std::nullopt;
+            if (op == Op::UpdateIcon) {
+                updating.set_value();
+                responsive = menu.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+            }
+            if (op == Op::ShowContextMenu)
+                shown.set_value(status);
+            return true;
+        });
+    TrayController tray;
+    REQUIRE(tray.init());
+    auto worker = std::async(std::launch::async, [&] { tray.setState(TrayStatus::Offline, "Disconnected"); });
+    REQUIRE(updating.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    tray.showMenu();
+    worker.get();
+    REQUIRE(responsive);
+    CHECK(menu.get() == TrayStatus::Offline);
 }

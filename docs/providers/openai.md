@@ -16,9 +16,11 @@ Quota from [OpenAIAdapter](../../src/providers/openai/OpenAIAdapter.cpp) uses ro
 
 The [throughput query](../../src/reporting/AnalysisQueryEngine.cpp) uses recorded request tokens for both totals and the minute chart. Cumulative counters contribute the portion of each interval beyond recorded requests. Subsecond timestamps order requests and counters within a rollout. When replay finds a request and its previously saved cumulative counter on the same line, it links the two so the request only offsets the interval ending at that counter. Replay also restores fractional timestamps on saved counters that a recorded response supersedes. JiStats also saves the rollout line on each counter. Line order can place whole-second readings when it agrees with the fractional timestamps. When the line is unavailable, JiStats combines possible boundary readings across successive unordered seconds and their surrounding counters. It uses the observed counter range as evidence and chooses the combined sequence with the fewest resets and then the least growth. Each distinct reading splits the corresponding rise or drop before JiStats counts estimated prompts and assigns growth to its observation minute. The nearest timed counters bound which unlinked requests can offset each split. These totals remain estimates. JiStats scans recently updated files, including resumed sessions in older directories, and averages rates over the full window. Quota responses carry parsed values only. These events are separate from subscription reports, recovery, and general usage rollups.
 
+JiStats reads changed JSONL rollouts one line at a time. It accepts account windows tagged `codex` and legacy readings without a limit ID. It skips model-specific IDs and readings with no windows. A ChatGPT plan can [share limits with Codex](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-usage-limits). The percentages shown here only describe the windows Codex reported.
+
 Quota refresh checks rollout file sizes and modification times, reusing the parsed quota observations from unchanged files in the running adapter. It rereads changed rollouts, including older sessions that receive a new observation, and drops cache entries for removed files. The cache is memory-only.
 
-At startup, the dashboard restores the Codex source and each recorded reset from saved quota snapshots while the live refresh runs.
+At startup, JiStats restores saved Codex readings separately for each account. If a newer event reports just one window, the dashboard keeps the other window until its reset. The original observation time stays with that balance, and the refresh does not add a new history entry for it.
 
 ### Codex SQLite privacy boundary
 
@@ -32,7 +34,7 @@ The freshness check considers WAL and SHM sidecars. Overview uses 5-minute model
 
 ## Import ChatGPT history
 
-Extract the official export. In **File → Import OpenAI Export…**, select the extracted `conversations.json`. Keep at least one recognized companion file beside it (`chat.html`, `message_feedback.json`, or `user.json`). The [importer](../../src/providers/openai/OpenAIExportImport.cpp) accepts the extracted directory or its `conversations.json`. The app picker selects the JSON file. Raw ZIP import is deferred.
+Extract the official export. In **File → Import ChatGPT history…**, select the extracted `conversations.json`. Keep at least one recognized companion file beside it (`chat.html`, `message_feedback.json`, or `user.json`). The [importer](../../src/providers/openai/OpenAIExportImport.cpp) accepts the extracted directory or its `conversations.json`. The app picker selects the JSON file. Raw ZIP import is deferred.
 
 The importer records timestamped user messages as historical activity. Later exports add only new conversation and message IDs, even if the export folder name or date coverage changes. When JiStats upgrades an existing database, it removes repeated ChatGPT import rows and keeps the first saved row for each message. Live quota, reset times, and exact token or cost totals come from their own sources. Use the [export fixture and redaction note](../fixtures/openai/chatgpt-export-derived-fixture-note.md) and the [augmentation fixture checklist](../fixtures/openai/subscription-augmentation-fixture-guide.md) when changing the parser or import flow.
 

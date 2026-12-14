@@ -980,6 +980,8 @@ TEST_CASE("AppController shows the dashboard and tray while startup quota is pen
     const HWND dashboard = FindWindowW(L"JiStatsDashboardWindow", nullptr);
     const HWND settings = FindWindowExW(dashboard, nullptr, L"Button", L"&Settings...");
     const bool settingsDisabled = settings != nullptr && !IsWindowEnabled(settings);
+    const bool requested = app.dispatchTrayEventForTesting(TrayController::TestEvent::MenuPreferences);
+    const bool openedEarly = app.isDashboardShellDialogOpenForTesting(DashboardShellDialog::Preferences);
     releaseQuota.set_value();
 
     REQUIRE(startup.get());
@@ -993,6 +995,10 @@ TEST_CASE("AppController shows the dashboard and tray while startup quota is pen
     CHECK(trayShowHandled);
     CHECK(dashboardShown);
     CHECK(settingsDisabled);
+    CHECK(requested);
+    CHECK_FALSE(openedEarly);
+    CHECK(waitForCondition(
+        [&app] { return app.isDashboardShellDialogOpenForTesting(DashboardShellDialog::Preferences); }));
     CHECK(waitForCondition([settings]() { return settings != nullptr && IsWindowEnabled(settings) != FALSE; }));
     const auto ready = app.getDashboardViewModelForTesting();
     CHECK_FALSE(ready.startupPending);
@@ -1983,7 +1989,7 @@ TEST_CASE("AppController dashboard shell menu opens settings help and about wind
 
     REQUIRE(app.init());
 
-    REQUIRE(app.dispatchDashboardShellCommandForTesting(DashboardShellCommand::FileSettings));
+    REQUIRE(app.dispatchTrayEventForTesting(TrayController::TestEvent::MenuPreferences));
     REQUIRE(waitForCondition([&app]() {
         return app.isDashboardShellDialogOpenForTesting(DashboardShellDialog::Preferences);
     }));
@@ -2088,13 +2094,9 @@ TEST_CASE("AppController About dialog reflects the current about-content contrac
     const std::string aboutBody =
         app.getDashboardShellDialogBodyTextForTesting(DashboardShellDialog::About);
     CHECK(aboutBody.find("Version:") != std::string::npos);
-    CHECK(aboutBody.find("Status: Early implementation") != std::string::npos);
-    CHECK(aboutBody.find("Provider scope:") != std::string::npos);
-    CHECK(aboutBody.find("OpenAI / Codex, MiniMax, Claude Code, Kimi Code, Grok, and Cursor") != std::string::npos);
-    CHECK(aboutBody.find("All provider integrations are optional and disabled by default until enabled in Settings.") != std::string::npos);
-    CHECK(aboutBody.find("OpenAI and MiniMax ship with subscription-level support in v1.0.") != std::string::npos);
-    CHECK(aboutBody.find("OpenAI API-platform import and broader MiniMax PAYG support remain follow-on refinement.") != std::string::npos);
-    CHECK(aboutBody.find("Claude Code and Kimi Code ship as bounded local-first providers for v1.0.") != std::string::npos);
+    CHECK(aboutBody.find("subscription limits") != std::string::npos);
+    CHECK(aboutBody.find("Settings") != std::string::npos);
+    CHECK(aboutBody.find("Early implementation") == std::string::npos);
     CHECK(aboutBody.find("License:") != std::string::npos);
     CHECK(aboutBody.find("Primary goal:") == std::string::npos);
     CHECK(aboutBody.find("Platform:") == std::string::npos);
@@ -4136,11 +4138,11 @@ TEST_CASE("AppController displays and saves one Codex allowance per observed win
     REQUIRE(app.init());
 
     const auto summaries = app.getDashboardUsageProgressSummariesForTesting();
-    const auto isCodexSummary = [](const DashboardSummaryItem& item) { return item.label == "OpenAI Subscription"; };
+    const auto isCodexSummary = [](const DashboardSummaryItem& item) { return item.label == "ChatGPT / Codex"; };
     REQUIRE(std::count_if(summaries.begin(), summaries.end(), isCodexSummary) == 1);
     const auto summary = std::find_if(summaries.begin(), summaries.end(), isCodexSummary);
-    CHECK(summary->badge == (paired ? "Primary window: 94% remaining" : "7-day: 94% remaining"));
-    CHECK(summary->secondaryBadge == (paired ? "Secondary window: 94% remaining" : ""));
+    CHECK(summary->badge == (paired ? "5-hour: 94% remaining" : "7-day: 94% remaining"));
+    CHECK(summary->secondaryBadge == (paired ? "7-day: 94% remaining" : ""));
     app.shutdown();
 
     StorageService storage;
@@ -4571,6 +4573,79 @@ TEST_CASE("Cursor quota history keeps one allowance across a database upgrade",
     }
 }
 
+TEST_CASE("Codex startup keeps matching windows in separate accounts and retains an unexpired sibling",
+          "[app][codex][quota_windows]") {
+    requireSqlite();
+    TempTestDatabase db;
+    const bool expired = GENERATE(false, true);
+    const auto now = std::time(nullptr);
+    const auto reset = now + (expired ? -10 : 3600);
+    const auto older = toUtcIso(now - 600);
+    for (auto key : {"openai.runtime_status", "other", "legacy"}) {
+        seedPersistedQuotaSnapshot(db.path(), "openai", key, "Codex", "openai_subscription_codex_local:interval",
+                                   "Codex", "interval", now - 60, 30, 100, 70);
+    }
+    {
+        StorageService storage;
+        REQUIRE(storage.init(db.path()));
+        REQUIRE(SettingsService(storage).setBool("runtime.openai_subscription_tracking_enabled", true));
+        // Identical interval rows exercise the seen set. The third account's interval spans a week
+        // and matches the first account's weekly values, but has no weekly copy of its own.
+        REQUIRE(storage
+                    .execute("UPDATE quota_snapshots SET window_start_utc=?,window_end_utc=? WHERE account_id IN "
+                             "(SELECT id FROM accounts WHERE account_key='legacy')",
+                             {toUtcIso(reset - 7 * 86400), toUtcIso(reset)})
+                    .success());
+        REQUIRE(storage
+                    .execute("INSERT INTO plans(account_id,plan_key,plan_type,display_name,quota_window,limit_value) "
+                             "SELECT id, 'openai_subscription_codex_local:weekly','subscription','Codex','weekly',100 "
+                             "FROM accounts WHERE account_key='openai.runtime_status'")
+                    .success());
+        REQUIRE(
+            storage
+                .execute(
+                    "INSERT INTO quota_snapshots(provider_id,account_id,plan_id,snapshot_time_utc,"
+                    "window_start_utc,window_end_utc,used_value,limit_value,remaining_value,confidence_tier,"
+                    "basis_summary,quota_dimension,is_reconciled) "
+                    "SELECT a.provider_id,a.id,p.id,?,?,?,30,100,70,'high','Codex','percent',0 FROM plans p "
+                    "JOIN accounts a ON p.account_id=a.id WHERE p.plan_key='openai_subscription_codex_local:weekly'",
+                    {older, toUtcIso(reset - 7 * 86400), toUtcIso(reset)})
+                .success());
+    }
+    AppController app;
+    std::promise<void> release;
+    const auto ready = release.get_future().share();
+    app.setBeforeRuntimePublicationForTesting([ready] { ready.wait(); });
+    app.setHeadlessForTesting(true);
+    app.setDatabasePathForTesting(db.path());
+    app.setProviderManagerForTesting(makeProviderManager(
+        {makeCurrentQuotaProvider("openai", "OpenAI", 45, 100, now, "interval", "openai_subscription_codex_local")}));
+    REQUIRE(app.init());
+    const auto cached = app.getDashboardViewModelForTesting();
+    REQUIRE(cached.providers.size() == 3);
+    for (const auto& provider : cached.providers) {
+        CAPTURE(provider.accountId);
+        const bool hasWeek = !expired && provider.accountId == "openai.runtime_status";
+        REQUIRE(provider.quotas.size() == (hasWeek ? 2 : 1));
+        CHECK(provider.quotas.front().windowType == "interval");
+        if (hasWeek) {
+            CHECK(provider.quotas.back().observationTime == older);
+            CHECK(provider.quotas.back().windowResetAt == reset);
+        }
+    }
+    release.set_value();
+    REQUIRE(waitForCondition([&] {
+        const auto live = app.getDashboardViewModelForTesting();
+        return live.providers.size() == 1 && !live.providers.front().quotas.empty() &&
+               live.providers.front().quotas.front().used == 45;
+    }));
+    const auto live = app.getDashboardViewModelForTesting();
+    REQUIRE(live.providers.front().quotas.size() == (expired ? 1 : 2));
+    if (!expired)
+        CHECK(live.providers.front().quotas.back().observationTime == older);
+    app.shutdown();
+}
+
 TEST_CASE("AppController keeps Cursor Auto ahead of API in cached quota", "[app][runtime][quota_history]") {
     requireSqlite();
     TempTestDatabase dbPath;
@@ -4597,6 +4672,8 @@ TEST_CASE("AppController keeps Cursor Auto ahead of API in cached quota", "[app]
                     "JOIN plans pl ON pl.account_id = qs.account_id AND pl.plan_key = 'cursor_subscription_api:api';")
                 .success());
     }
+    seedPersistedQuotaSnapshot(dbPath.path(), "cursor", "cursor.other", "Earlier account",
+                               "cursor_subscription_api:auto", "Cursor Subscription", "auto", now - 120, 55, 100, 45);
     AppController app;
     std::promise<void> releasePublication;
     const auto ready = releasePublication.get_future().share();
@@ -4615,6 +4692,13 @@ TEST_CASE("AppController keeps Cursor Auto ahead of API in cached quota", "[app]
     CHECK(cursor->quotas.front().remaining == 80);
     CHECK(cursor->quotas.back().windowType == "api");
     CHECK(cursor->quotas.back().remaining == 35);
+    REQUIRE(cached.providers.size() == 2);
+    CHECK(cursor->accountId == "cursor.runtime_status");
+    const auto& earlier = cached.providers.back();
+    CHECK(earlier.accountId == "cursor.other");
+    CHECK(earlier.lastSyncTime != cursor->lastSyncTime);
+    REQUIRE(earlier.quotas.size() == 1);
+    CHECK(earlier.quotas.front().remaining == 45);
     releasePublication.set_value();
     app.shutdown();
 }
@@ -4707,7 +4791,7 @@ TEST_CASE("AppController retains successful Dashboard quota readings through an 
         CHECK(quota.providerSurface == reading.providerSurface);
 
         const auto summaries = app.getDashboardUsageProgressSummariesForTesting();
-        const auto summary = findUsageSummary(summaries, "OpenAI Subscription");
+        const auto summary = findUsageSummary(summaries, "ChatGPT / Codex");
         REQUIRE(summary.has_value());
         CHECK(summary->percentage == 75);
         CHECK(summary->secondaryPercentage == 62);
@@ -5410,7 +5494,7 @@ TEST_CASE("AppController normalizes quota fields and dashboard summaries to rema
 
     const std::vector<DashboardSummaryItem> summaries =
         app.getDashboardUsageProgressSummariesForTesting();
-    const auto openaiSummary = findUsageSummary(summaries, "OpenAI Subscription");
+    const auto openaiSummary = findUsageSummary(summaries, "ChatGPT / Codex");
     REQUIRE(openaiSummary.has_value());
     CHECK(openaiSummary->detail.find("75% remaining") != std::string::npos);
     CHECK(openaiSummary->detail.find("75 of 100 left") == std::string::npos);
@@ -5495,7 +5579,7 @@ TEST_CASE("AppController startup hydration shows persisted quota state while liv
     CHECK(hydratedViewModel.providers.front().quotas.front().remaining == 40);
 
     const auto hydratedSummary =
-        findUsageSummary(app.getDashboardUsageProgressSummariesForTesting(), "OpenAI Subscription");
+        findUsageSummary(app.getDashboardUsageProgressSummariesForTesting(), "ChatGPT / Codex");
     REQUIRE(hydratedSummary.has_value());
     CHECK(hydratedSummary->detail.find("40% remaining") != std::string::npos);
 
@@ -5587,7 +5671,7 @@ TEST_CASE("AppController retains only matching MiniMax quota after a failed star
     TempTestDatabase dbPath;
     seedStartupPreferences(dbPath.path(), false, false, false, true, false, false);
     const auto snapshotTime = std::time(nullptr) - 180;
-    seedPersistedQuotaSnapshot(dbPath.path(), "minimax", "acct-minimax-startup", "MiniMax Startup Account", plan,
+    seedPersistedQuotaSnapshot(dbPath.path(), "minimax", "minimax.runtime_status", "MiniMax Startup Account", plan,
                                "MiniMax", "interval", snapshotTime, 420, 1000, 580);
 
     auto failure = makeFailedQuotaResponse("network unreachable");
@@ -6130,7 +6214,7 @@ TEST_CASE("AppController prefers explicit MiniMax remaining values without regre
 
     const std::vector<DashboardSummaryItem> summaries =
         app.getDashboardUsageProgressSummariesForTesting();
-    const auto openaiSummary = findUsageSummary(summaries, "OpenAI Subscription");
+    const auto openaiSummary = findUsageSummary(summaries, "ChatGPT / Codex");
     REQUIRE(openaiSummary.has_value());
     CHECK(openaiSummary->percentage == 75);
 
@@ -6676,7 +6760,7 @@ TEST_CASE("AppController persists and rehydrates the last selected provider scop
     const auto selectedSummary =
         findUsageSummary(app.getDashboardUsageProgressSummariesForTesting(), "MiniMax - Coding Plan");
     REQUIRE(selectedSummary.has_value());
-    CHECK(findUsageSummary(app.getDashboardUsageProgressSummariesForTesting(), "OpenAI Subscription").has_value());
+    CHECK(findUsageSummary(app.getDashboardUsageProgressSummariesForTesting(), "ChatGPT / Codex").has_value());
 
     const DashboardPreferences storedPreferences = loadStartupPreferences(dbPath.path());
     CHECK(storedPreferences.lastSelectedProviderId == "minimax");
@@ -6693,8 +6777,8 @@ TEST_CASE("AppController persists and rehydrates the last selected provider scop
     const DashboardViewModel rehydratedViewModel = rehydratedApp.getDashboardViewModelForTesting();
     CHECK(rehydratedViewModel.preferences.lastSelectedProviderId == "minimax");
     CHECK(rehydratedViewModel.preferences.lastSelectedAccountId == "minimax.runtime_status");
-    CHECK(findUsageSummary(rehydratedApp.getDashboardUsageProgressSummariesForTesting(), "OpenAI Subscription")
-              .has_value());
+    CHECK(
+        findUsageSummary(rehydratedApp.getDashboardUsageProgressSummariesForTesting(), "ChatGPT / Codex").has_value());
 
     rehydratedApp.shutdown();
 }
@@ -8049,4 +8133,132 @@ TEST_CASE("AppController retention pass preserves recovery metadata", "[app][ret
     }
 
     app.shutdown();
+}
+
+TEST_CASE("Claude status line keeps subscription windows separate from local activity",
+          "[app][claude][quota_history]") {
+    requireSqlite();
+    TempTestDirectory home("jistats_claude_limits");
+    ScopedEnvironmentVariable config("CLAUDE_CONFIG_DIR", home.path().string());
+    const auto now = std::time(nullptr);
+    const std::string week = R"("seven_day":{"used_percentage":80,"resets_at":)" + std::to_string(now + 86400) + "}";
+    const auto input = R"({"session_id":"private","rate_limits":{"five_hour":{"used_percentage":0,"resets_at":)" +
+                       std::to_string(now + 3600) + "}," + week + "}}";
+    const auto savedAt = now - 60;
+    const auto first = std::chrono::system_clock::from_time_t(savedAt) + std::chrono::milliseconds(100);
+    REQUIRE(ClaudeCodeAdapter::captureStatusLine(input, first) == "5h 100% left | 7d 20% left");
+    std::ifstream saved(home.path() / "jistats-limits.json");
+    std::string data;
+    std::getline(saved, data);
+    saved.close();
+    CHECK(data.find("private") == std::string::npos);
+    const auto writeTime = std::filesystem::last_write_time(home.path() / "jistats-limits.json");
+    REQUIRE(ClaudeCodeAdapter::captureStatusLine(input, first + std::chrono::milliseconds(200)) ==
+            "5h 100% left | 7d 20% left");
+    CHECK(std::filesystem::last_write_time(home.path() / "jistats-limits.json") == writeTime);
+    CHECK(ClaudeCodeAdapter().fetchQuota().snapshotTime == savedAt);
+    CHECK(ClaudeCodeAdapter().validateCredentials());
+    TempTestDatabase db;
+    seedStartupPreferences(db.path(), false, false, false, false, true, false);
+    auto adapter = std::make_shared<ClaudeCodeAdapter>();
+    AppController app;
+    app.setHeadlessForTesting(true);
+    app.setDatabasePathForTesting(db.path());
+    auto providers = std::make_shared<ProviderManager>();
+    providers->addProvider(adapter);
+    app.setProviderManagerForTesting(providers);
+    REQUIRE(app.init());
+    app.refreshRuntimeForTesting();
+    const auto summary = findUsageSummary(app.getDashboardUsageProgressSummariesForTesting(), "Claude Code");
+    REQUIRE(summary.has_value());
+    CHECK(summary->percentage == 100);
+    CHECK(summary->secondaryPercentage == 20);
+    CHECK(app.getDashboardViewModelForTesting().runtimeSummaries.empty());
+    const auto metrics = app.getTaskbarMetricsForTesting();
+    REQUIRE(metrics.size() == 1);
+    CHECK(metrics.front().windowResetAt == now + 3600);
+    CHECK(metrics.front().secondaryWindowResetAt == now + 86400);
+    const auto session =
+        R"({"rate_limits":{"five_hour":{"used_percentage":34,"resets_at":)" + std::to_string(now + 3600) + "}}}";
+    CHECK(ClaudeCodeAdapter::captureStatusLine(session, first + std::chrono::milliseconds(100)) == "5h 100% left");
+    REQUIRE(ClaudeCodeAdapter::captureStatusLine(session, first + std::chrono::milliseconds(400)) == "5h 66% left");
+    CHECK(ClaudeCodeAdapter::captureStatusLine(input, first) == "5h 66% left | 7d 20% left");
+    app.refreshRuntimeForTesting();
+    app.refreshRuntimeForTesting();
+    app.shutdown();
+    StorageService storage;
+    REQUIRE(storage.init(db.path()));
+    auto rows = storage.execute(
+        "SELECT remaining_value FROM quota_snapshots WHERE quota_dimension='percent' ORDER BY remaining_value");
+    REQUIRE(rows.rowCount() == 3);
+    CHECK(rows.getInt64(0, 0) == 20);
+    CHECK(rows.getInt64(1, 0) == 66);
+    CHECK(rows.getInt64(2, 0) == 100);
+    REQUIRE(ClaudeCodeAdapter::captureStatusLine(
+                R"({"rate_limits":{"five_hour":{"used_percentage":-1,"resets_at":1},)" + week + "}}") == "7d 20% left");
+    const auto weekly = adapter->fetchQuota();
+    REQUIRE(weekly.success);
+    CHECK(weekly.windowType == "interval");
+    CHECK(weekly.remaining == 66);
+    CHECK(weekly.secondaryRemaining == 20);
+    CHECK(weekly.snapshotSubsecondNs == 500000000);
+    CHECK(weekly.secondarySnapshotSubsecondNs == 100000000);
+    for (const auto* missing : {"{}", R"({"rate_limits":{"five_hour":{"used_percentage":123,"resets_at":1}}})"}) {
+        CHECK(ClaudeCodeAdapter::captureStatusLine(missing) == "Claude quota unavailable");
+        const auto retained = adapter->fetchQuota();
+        REQUIRE(retained.success);
+        CHECK(retained.remaining == weekly.remaining);
+        CHECK(retained.windowEnd == weekly.windowEnd);
+        CHECK(retained.snapshotTime == weekly.snapshotTime);
+    }
+    std::ofstream(home.path() / "jistats-limits.json")
+        << R"({"observed_at":1,"seven_day":{"used_percentage":80,"resets_at":2}})";
+    CHECK_FALSE(adapter->fetchQuota().success);
+}
+
+TEST_CASE("Claude command writes only while saved tracking is enabled", "[app][claude][preferences]") {
+    requireSqlite();
+    TempTestDirectory home("jistats_claude_consent");
+    ScopedEnvironmentVariable local("LOCALAPPDATA", home.path().string());
+    ScopedEnvironmentVariable config("CLAUDE_CONFIG_DIR", home.path().string());
+    const auto path = home.path() / "jistats-limits.json";
+    const auto input = R"({"rate_limits":{"five_hour":{"used_percentage":37,"resets_at":)" +
+                       std::to_string(std::time(nullptr) + 3600) + "}}}";
+    CHECK(AppController::captureClaudeStatusLine(input) == "Claude settings unavailable. Retry shortly.");
+    CHECK_FALSE(std::filesystem::exists(home.path() / "JiStats"));
+    StorageService storage;
+    REQUIRE(storage.init());
+    SettingsService settings(storage);
+    CHECK(AppController::captureClaudeStatusLine(input) == "Claude tracking disabled");
+    CHECK_FALSE(std::filesystem::exists(path));
+    REQUIRE(settings.setBool("runtime.claude_code_enabled", true));
+    CHECK(AppController::captureClaudeStatusLine(input) == "5h 63% left");
+    REQUIRE(std::filesystem::remove(path));
+    CHECK(AppController::captureClaudeStatusLine(std::string(30000, '[') + std::string(30000, ']')).empty());
+    CHECK_FALSE(std::filesystem::exists(path));
+    REQUIRE(storage.execute("ALTER TABLE settings RENAME TO unavailable").success());
+    CHECK(AppController::captureClaudeStatusLine(input) == "Claude settings unavailable. Retry shortly.");
+    CHECK_FALSE(std::filesystem::exists(path));
+    REQUIRE(storage.execute("ALTER TABLE unavailable RENAME TO settings").success());
+    // A waiting command must read consent after the peer releases the settings commit lock.
+    const auto filename = std::filesystem::path(storage.getDbPath());
+    const HANDLE database =
+        CreateFileW(filename.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(database != INVALID_HANDLE_VALUE);
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool identified = GetFileInformationByHandle(database, &info) != FALSE;
+    CloseHandle(database);
+    REQUIRE(identified);
+    const auto name = L"Global\\JiStats.ClaudeStatusLine." + std::to_wstring(info.dwVolumeSerialNumber) + L"." +
+                      std::to_wstring(info.nFileIndexHigh) + L"." + std::to_wstring(info.nFileIndexLow);
+    const std::unique_ptr<void, decltype(&CloseHandle)> commit(CreateMutexW(nullptr, TRUE, name.c_str()), CloseHandle);
+    REQUIRE(commit);
+    auto waiting = std::async(std::launch::async, [&] { return AppController::captureClaudeStatusLine(input); });
+    CHECK(waiting.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout);
+    REQUIRE(settings.setBool("runtime.claude_code_enabled", false));
+    REQUIRE(ReleaseMutex(commit.get()));
+    CHECK(waiting.get() == "Claude tracking disabled");
+    CHECK(AppController::captureClaudeStatusLine(input) == "Claude tracking disabled");
+    CHECK_FALSE(std::filesystem::exists(path));
 }

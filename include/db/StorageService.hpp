@@ -293,7 +293,10 @@ public:
     
     // Initialize the database
     bool init(const std::string& dbPath = "jistats.db");
-    
+
+    // Read existing preferences without seeding or upgrading the dashboard database.
+    bool openDefaultReadOnly();
+
     // Close the database
     void close();
     
