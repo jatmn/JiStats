@@ -246,46 +246,6 @@ std::chrono::milliseconds adaptiveWatcherIntervalOrDormant(
     return adaptiveWatcherInterval(baseInterval, maxInterval, unchangedPasses);
 }
 
-std::string tryGetEnvironmentVariable(const char* name) {
-    if (!name || *name == '\0') {
-        return {};
-    }
-
-    char* value = nullptr;
-    std::size_t valueLength = 0;
-    if (_dupenv_s(&value, &valueLength, name) != 0 || value == nullptr) {
-        return {};
-    }
-
-    const std::string resolvedValue(value);
-    free(value);
-    return resolvedValue;
-}
-
-std::string resolveCodexRolloutDirectoryForRefreshWatcher() {
-    const std::string codexHome = tryGetEnvironmentVariable("CODEX_HOME");
-    if (!codexHome.empty()) {
-        return (std::filesystem::path(codexHome) / "sessions").string();
-    }
-
-    const std::string userProfile = tryGetEnvironmentVariable("USERPROFILE");
-    if (!userProfile.empty()) {
-        return (std::filesystem::path(userProfile) / ".codex" / "sessions").string();
-    }
-
-    const std::string home = tryGetEnvironmentVariable("HOME");
-    if (!home.empty()) {
-        return (std::filesystem::path(home) / ".codex" / "sessions").string();
-    }
-
-    return {};
-}
-
-bool isCodexRolloutPath(const std::filesystem::path& path) {
-    const std::string filename = path.filename().string();
-    return filename.rfind("rollout-", 0) == 0 && path.extension() == ".jsonl";
-}
-
 bool shouldReplaceRefreshWatcherSample(
     const std::optional<RefreshWatcherFileSample>& current,
     const RefreshWatcherFileSample& candidate) {
@@ -4281,9 +4241,12 @@ public:
             : provider->directQuotaApiThrottleKey();
         DirectApiQuotaPollState& pollState = directApiQuotaPollStates[throttleKey];
         const std::time_t intervalSeconds = currentDirectApiQuotaPollIntervalSeconds(pollState, now);
-        if (pollState.hasResponse &&
-            pollState.lastAttemptAt > 0 &&
-            (now - pollState.lastAttemptAt) < intervalSeconds) {
+        // Cross a known reset once, even during stable polling. A provider repeating
+        // an already expired timestamp must not trigger an immediate retry loop.
+        const auto crossedReset = [&](std::time_t end) { return end > pollState.lastAttemptAt && end <= now; };
+        if (pollState.hasResponse && pollState.lastAttemptAt > 0 && now >= pollState.lastAttemptAt &&
+            (now - pollState.lastAttemptAt) < intervalSeconds && !crossedReset(pollState.response.windowEnd) &&
+            !crossedReset(pollState.response.secondaryWindowEnd)) {
             // The post-catch-up rebuild may reuse a result fetched in this cycle.
             if (pollState.fetchedInRefresh == refresh.generation) {
                 refresh.fetchedProviderKeys.insert(provider->getProviderKey());
@@ -4337,7 +4300,8 @@ public:
                 nextProvider = providers.erase(nextProvider);
                 continue;
             }
-            if (refresh.deferNewSubscriptions && (key == "grok" || key == "cursor")) {
+            if (refresh.deferNewSubscriptions &&
+                (key == "grok" || key == "cursor" || (key == "openai" && provider->hasDirectQuotaApiConfigured()))) {
                 QuotaResponse pending;
                 pending.unavailable = true;
                 pending.error = "Checking subscription quota";
@@ -4636,10 +4600,11 @@ public:
                 provider->setEnabled(isProviderTrackingEnabled(preferences, key));
             }
         }
+        const auto codex = preferences.openaiSubscriptionTrackingEnabled ? resolveOpenAIRuntimeAdapter() : nullptr;
         const unsigned subscriptionMask = (preferences.grokSubscriptionTrackingEnabled ? 1u : 0u) |
-                                          (preferences.cursorSubscriptionTrackingEnabled ? 2u : 0u);
-        const bool watchCodexRollouts = !deferCodexRolloutBaseline && preferences.openaiSubscriptionTrackingEnabled &&
-                                        resolveOpenAIRuntimeAdapter();
+                                          (preferences.cursorSubscriptionTrackingEnabled ? 2u : 0u) |
+                                          (codex && codex->hasDirectQuotaApiConfigured() ? 4u : 0u);
+        const bool watchCodexRollouts = !deferCodexRolloutBaseline && codex;
         std::unique_lock<std::mutex> lock(refreshWatcherMutex);
         const bool codexWatchChanged = openAICodexWatcherEnabled != watchCodexRollouts;
         if (codexWatchChanged) {
@@ -4988,7 +4953,7 @@ public:
         }
 #endif
 
-        const std::string directoryPath = resolveCodexRolloutDirectoryForRefreshWatcher();
+        const std::string directoryPath = OpenAIAdapter::resolveCodexRolloutDirectory();
         if (directoryPath.empty()) {
             return std::nullopt;
         }
@@ -5004,7 +4969,7 @@ public:
                  root, std::filesystem::directory_options::skip_permission_denied, ec);
              !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
             const auto& entry = *it;
-            if (!entry.is_regular_file(ec) || ec || !isCodexRolloutPath(entry.path())) {
+            if (!OpenAIAdapter::isRolloutFilePath(entry.path()) || !entry.is_regular_file(ec) || ec) {
                 ec.clear();
                 continue;
             }
@@ -5141,11 +5106,17 @@ public:
                 const std::time_t now = currentTime();
                 const unsigned subscriptionMask = subscriptionWatchMask.load();
                 const bool additionalSubscriptions = subscriptionMask != 0;
-                if (additionalSubscriptions || shouldRunMiniMaxRefreshWatcher()) {
+                const auto miniMaxActive = [this]() {
+                    std::lock_guard<std::mutex> lock(runtimeRefreshMutex);
+                    return shouldRunMiniMaxRefreshWatcher();
+                };
+                if (additionalSubscriptions || miniMaxActive()) {
                     refreshProviderRuntimeState(now, false, false);
                 }
 
+                std::unique_lock<std::mutex> refreshLock(runtimeRefreshMutex);
                 auto interval = nextMiniMaxRefreshWaitInterval(now);
+                refreshLock.unlock();
                 if (additionalSubscriptions) {
                     interval = std::min(interval, miniMaxRefreshPollInterval);
                 }

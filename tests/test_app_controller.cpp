@@ -5037,6 +5037,36 @@ TEST_CASE("AppController surfaces Kimi provider-exact quota windows as remaining
     CHECK(interval.getInt64(0, 1) == 36);
 }
 
+TEST_CASE("Codex direct reads share the subscription budget and refresh once at a reset", "[app][codex][polling]") {
+    requireSqlite();
+    TempTestDatabase dbPath;
+    seedStartupPreferences(dbPath.path(), false, false, true);
+    const auto now = std::time(nullptr);
+    auto response = makeQuotaResponse(now, 12, 100, "interval", "openai_subscription_codex_local");
+    response.windowEnd = now + 60;
+    auto provider = makeQuotaProvider("openai", "OpenAI", response, now);
+    provider->setDirectQuotaApiConfigured(true, "openai");
+    AppController app;
+    app.setHeadlessForTesting(true);
+    app.setDatabasePathForTesting(dbPath.path());
+    app.setProviderManagerForTesting(makeProviderManager({provider}));
+    app.setCurrentTimeForTesting(now);
+    REQUIRE(app.init());
+    app.refreshRuntimeForTesting();
+    const auto first = provider->getQuotaFetchCount();
+    REQUIRE(first > 0);
+    app.setCurrentTimeForTesting(now + 59);
+    app.refreshRuntimeForTesting();
+    CHECK(provider->getQuotaFetchCount() == first);
+    app.setCurrentTimeForTesting(now + 60);
+    app.refreshRuntimeForTesting();
+    CHECK(provider->getQuotaFetchCount() == first + 1);
+    app.setCurrentTimeForTesting(now + 61);
+    app.refreshRuntimeForTesting();
+    CHECK(provider->getQuotaFetchCount() == first + 1);
+    app.shutdown();
+}
+
 TEST_CASE("AppController throttles direct quota APIs per API surface with adaptive polling windows", "[app][runtime][polling]") {
     requireSqlite();
 

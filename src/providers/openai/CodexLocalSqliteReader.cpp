@@ -165,7 +165,8 @@ CodexLocalSqliteReadResult CodexLocalSqliteReader::readThreads(const std::string
         row.modelProvider = columnText(stmt, 1);
         row.model = columnText(stmt, 2);
         row.reasoningEffort = columnText(stmt, 3);
-        row.tokensUsed = sqlite3_column_int64(stmt, 4);
+        // SQLite would coerce NULL and nonnumeric strings to a real counter reset.
+        row.tokensUsed = sqlite3_column_type(stmt, 4) == SQLITE_INTEGER ? sqlite3_column_int64(stmt, 4) : -1;
         row.createdAtMs = sqlite3_column_int64(stmt, 5);
         row.updatedAtMs = sqlite3_column_int64(stmt, 6);
         result.threads.push_back(std::move(row));

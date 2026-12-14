@@ -340,3 +340,36 @@ TEST_CASE("CodexLocalUsageImporter stops when an account write rolls the scan ba
     CHECK(totalUsageTokens(storage) == 750);
 #endif
 }
+
+TEST_CASE("Codex counters distinguish a reset to zero from an unreadable value", "[codex][storage][import]") {
+#if !defined(JISTATS_USE_SYSTEM_SQLITE) && !defined(JISTATS_HAS_SQLITE)
+    SKIP("SQLite unavailable");
+#else
+    TempTestDatabase appDb, sourceDb;
+    StorageService storage;
+    REQUIRE(storage.init(appDb.path()));
+    CodexLocalUsageImporter importer(storage);
+    writeCodexStateDb(sourceDb.path(), 1000);
+    const auto scan = [&](const std::string& counter) {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open(sourceDb.path().c_str(), &db) == SQLITE_OK);
+        const auto sql = "UPDATE threads SET updated_at_ms=updated_at_ms+1000, tokens_used=" + counter;
+        execSql(db, sql.c_str());
+        sqlite3_close(db);
+        const auto result = importer.importFromSource(sourceDb.path(), 1700018000, 2);
+        REQUIRE(result.success);
+        return result;
+    };
+    CHECK(scan("1000").baselinedThreads == 1);
+    CHECK(scan("NULL").resetThreads == 0);
+    CHECK(scan("'unknown'").resetThreads == 0);
+    CHECK(scan("1025").deltaEventsInserted == 1);
+    CHECK(scan("0").resetThreads == 1);
+    CHECK(countUsageEvents(storage) == 1);
+    storage.close();
+    REQUIRE(storage.init(appDb.path()));
+    CHECK(scan("40").deltaEventsInserted == 1);
+    CHECK(scan("40").deltaEventsInserted == 0);
+    CHECK(totalUsageTokens(storage) == 65);
+#endif
+}
