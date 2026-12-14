@@ -2,7 +2,7 @@
 
 ![JiStats logo](assets/logo.png)
 
-JiStats is a local-first Windows 11 desktop app for monitoring AI provider quota, recent activity, and usage history. Choose a provider on the first screen to set up ChatGPT through Codex, Claude Code, MiniMax, Kimi Code, xAI Grok or Cursor. [Compare sources and setup](docs/capability-matrix.md) to see which limits each provider reports.
+JiStats is a local-first Windows 11 desktop app for monitoring AI provider quota, recent activity, and usage history. Open **Settings** to enable ChatGPT through Codex, Claude Code, MiniMax, Kimi Code, xAI Grok or Cursor. [Compare sources and setup](docs/capability-matrix.md) to see which limits each provider reports.
 
 - [Quick start](docs/quick-start.md) covers getting and launching the portable app.
 - [Build from source](#build-and-packaging) gives the commands to build the desktop app.

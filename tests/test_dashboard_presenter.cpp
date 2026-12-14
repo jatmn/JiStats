@@ -978,7 +978,7 @@ TEST_CASE("DashboardPresenter keeps all enabled quota accounts in Overview after
     CHECK(activityBounds.top < statusBounds.top);
 
     SendMessageW(viewport, WM_VSCROLL, SB_BOTTOM, 0);
-    CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"Sign in to Kimi Code to see subscription limits.") != nullptr);
+    CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"Kimi Code") == nullptr);
     CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"ChatGPT / Codex / openai.disabled") == nullptr);
 
     const auto summaries = presenter.getUsageProgressSummariesForTesting();
@@ -1770,34 +1770,50 @@ TEST_CASE("DashboardPresenter rejects a second manual HTML export request withou
     presenter.shutdown();
 }
 
-TEST_CASE("Dashboard setup opens provider settings without enabling collection", "[dashboard_presenter][setup]") {
+TEST_CASE("Overview omits setup and collapses an empty quota section", "[dashboard_presenter][setup]") {
     DashboardPresenter presenter;
     REQUIRE(presenter.init());
-    const HWND dashboard = FindWindowW(L"JiStatsDashboardWindow", nullptr);
+    const auto dashboard = FindWindowW(L"JiStatsDashboardWindow", nullptr);
     REQUIRE(dashboard);
-    const HWND viewport = FindWindowExW(dashboard, nullptr, L"JiStatsDashboardViewport", nullptr);
+    const auto viewport = FindWindowExW(dashboard, nullptr, L"JiStatsDashboardViewport", nullptr);
     REQUIRE(viewport);
-    const HWND chart = FindWindowExW(viewport, nullptr, L"JistatsCodexChart", nullptr);
-    REQUIRE(chart);
-    REQUIRE(waitForCondition([&] { return IsWindowVisible(dashboard); }));
-    CHECK_FALSE(IsWindowVisible(chart));
-    const HWND kimi = FindWindowExW(viewport, nullptr, L"Button", L"Kimi Code");
-    REQUIRE(kimi);
-    REQUIRE(IsWindowVisible(kimi));
-    SendMessageW(kimi, BM_CLICK, 0, 0);
-    const HWND settings = FindWindowW(L"JiStatsPreferencesWindow", nullptr);
-    REQUIRE(settings);
-    CHECK(IsWindowVisible(GetDlgItem(settingsPage(settings), 1117)));
-    CHECK_FALSE(presenter.getViewModel().preferences.kimiCodeEnabled);
-    auto model = makeQuotaViewModel();
-    model.analysis.codexThroughput.hasData = true;
-    presenter.updateViewModel(model);
-    REQUIRE(waitForCondition([&] { return !IsWindowVisible(kimi) && IsWindowVisible(chart); }));
+    const auto group = FindWindowExW(viewport, nullptr, L"STATIC", L"Subscription quota");
+    const auto activity = FindWindowExW(viewport, nullptr, L"STATIC", L"Recorded activity");
+    const auto status = FindWindowExW(viewport, nullptr, L"STATIC", L"System status");
+    REQUIRE(group);
+    REQUIRE(activity);
+    REQUIRE(status);
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(status) && !IsWindowVisible(group); }));
+    CHECK_FALSE(FindWindowExW(viewport, nullptr, L"Button", L"Kimi Code"));
+    RECT emptyTop{};
+    REQUIRE(GetWindowRect(status, &emptyTop));
+
+    auto mixed = makeQuotaViewModel();
+    auto unconfigured = makeKimiLocalRuntimeViewModel();
+    mixed.providers.insert(mixed.providers.begin(), unconfigured.providers.front());
+    mixed.preferences.kimiCodeEnabled = true;
+    mixed.preferences.claudeCodeEnabled = true;
+    mixed.providers[1].quotas.front().remainingPercentage = 0;
+    presenter.updateViewModel(mixed);
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(group) && IsWindowVisible(GetDlgItem(viewport, 1201)); }));
+    CHECK_FALSE(IsWindowVisible(GetDlgItem(viewport, 1202)));
+    CHECK_FALSE(FindWindowExW(viewport, nullptr, L"STATIC", L"Kimi Code"));
+    CHECK_FALSE(FindWindowExW(viewport, nullptr, L"STATIC", L"Claude Code"));
+    const auto summaries = presenter.getUsageProgressSummariesForTesting();
+    REQUIRE_FALSE(summaries.empty());
+    CHECK(summaries.front().percentage == 0);
+    presenter.updateViewModel(unconfigured);
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(activity) && !IsWindowVisible(group); }));
+    CHECK_FALSE(IsWindowVisible(GetDlgItem(viewport, 1200)));
+    RECT activityTop{};
+    REQUIRE(GetWindowRect(activity, &activityTop));
+    CHECK(activityTop.top == emptyTop.top);
     presenter.updateViewModel({});
-    REQUIRE(waitForCondition([&] { return IsWindowVisible(kimi) && !IsWindowVisible(chart); }));
+    REQUIRE(waitForCondition([&] { return !IsWindowVisible(activity) && !IsWindowVisible(group); }));
 }
 
-TEST_CASE("An enabled Claude account without quota opens its settings from Overview", "[dashboard_presenter][setup]") {
+TEST_CASE("Quota captions and the Claude command are available without Overview setup prompts",
+          "[dashboard_presenter][setup]") {
     DashboardPresenter presenter;
     REQUIRE(presenter.init());
     auto model = makeQuotaViewModel();
@@ -1812,11 +1828,7 @@ TEST_CASE("An enabled Claude account without quota opens its settings from Overv
     REQUIRE(dashboard);
     const auto viewport = FindWindowExW(dashboard, nullptr, L"JiStatsDashboardViewport", nullptr);
     REQUIRE(viewport);
-    HWND button = nullptr;
-    REQUIRE(waitForCondition([&] {
-        button = FindWindowExW(viewport, nullptr, L"BUTTON", L"Claude settings");
-        return button && IsWindowVisible(button);
-    }));
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(GetDlgItem(viewport, 1200)); }));
     const auto first = GetDlgItem(viewport, 1200);
     REQUIRE(first);
     wchar_t caption[2048]{};
@@ -1824,7 +1836,9 @@ TEST_CASE("An enabled Claude account without quota opens its settings from Overv
     CHECK(std::wstring(caption).find(L"5-hour") != std::wstring::npos);
     CHECK(std::wstring(caption).find(L"Resets in 2h 0m") != std::wstring::npos);
     CHECK(std::wstring(caption).find(L"resets ") != std::wstring::npos);
-    SendMessageW(button, BM_CLICK, 0, 0);
+    REQUIRE(presenter.dispatchShellCommandForTesting(DashboardShellCommand::FileSettings));
+    REQUIRE(waitForCondition([&] { return presenter.isShellDialogOpenForTesting(DashboardShellDialog::Preferences); }));
+    REQUIRE(presenter.selectPreferencesTabForTesting(3));
     const auto settings = FindWindowW(L"JiStatsPreferencesWindow", nullptr);
     REQUIRE(settings);
     const auto entry = GetDlgItem(settingsPage(settings), 1125);

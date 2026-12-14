@@ -646,7 +646,6 @@ QuotaResponse OpenAIAdapter::fetchQuota() {
     if (rolloutDirectory.empty()) {
         pImpl->rolloutQuotaCache.clear();
         q.success = false;
-        q.unavailable = true;
         q.error = "Unable to determine the local Codex rollout directory";
         q.snapshotTime = std::time(nullptr);
         return q;
@@ -800,12 +799,14 @@ CodexRateLimitSnapshot readLatestRolloutQuota(const std::string& directoryPath, 
 
     std::error_code ec;
     const std::filesystem::path root(directoryPath);
-    if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
+    const bool exists = std::filesystem::exists(root, ec);
+    if (!exists || !std::filesystem::is_directory(root, ec)) {
         if (cache != nullptr) {
             cache->clear();
         }
-        latestSnapshot.missingRollouts = !ec;
-        latestSnapshot.error = "Codex rollout directory does not exist";
+        latestSnapshot.missingRollouts = !exists && !ec;
+        latestSnapshot.error = latestSnapshot.missingRollouts ? "Codex rollout directory does not exist"
+                                                              : "Cannot access the Codex rollout directory";
         return latestSnapshot;
     }
 
