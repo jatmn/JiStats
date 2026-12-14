@@ -4,6 +4,8 @@ Record completed work, the revision and evidence, and any remaining verification
 
 ## Handoffs
 
+- [PR #161](https://github.com/jatmn/JiStats/pull/161) review follow-up. Status commands coordinate with preference writes and preserve the observation time for each reported Claude window. The [local allowlist](providers/local-redaction.md#claude-appendix) covers only quota values, resets and timestamps. Startup restores unexpired Codex windows per account and honors a queued Settings request.
+
 - [PR #161](https://github.com/jatmn/JiStats/pull/161) follow-up. The Claude command checks the saved toggle through a read-only connection. An empty update leaves the previous observation intact until expiry. The tray menu reads status without waiting for icon registration. Regression coverage includes a missing database, consent changes, expiry and a menu request during an icon update.
 
 - The dashboard now opens provider setup directly, hides empty charts and activity, and shows both reported Codex windows. Provider Details and History keep source labels. The visible dashboard refreshes once per minute. Rollout quota reads stream JSONL and skip model-specific limits. Refresh reuses the 30-minute total and skips unused provider breakdown queries. Cached readings keep their account identity. The tray restores its icon after Explorer restarts and routes Settings to the preferences window. [Issue #112](https://github.com/jatmn/JiStats/issues/112)

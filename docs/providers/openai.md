@@ -20,7 +20,7 @@ JiStats reads changed JSONL rollouts one line at a time. It accepts account wind
 
 Quota refresh checks rollout file sizes and modification times, reusing the parsed quota observations from unchanged files in the running adapter. It rereads changed rollouts, including older sessions that receive a new observation, and drops cache entries for removed files. The cache is memory-only.
 
-At startup, the dashboard restores the Codex source and each recorded reset from saved quota snapshots while the live refresh runs.
+At startup, JiStats restores saved Codex readings separately for each account. If a newer event reports just one window, the dashboard keeps the other window until its reset. The original observation time stays with that balance, and the refresh does not add a new history entry for it.
 
 ### Codex SQLite privacy boundary
 

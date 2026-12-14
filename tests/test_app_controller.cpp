@@ -980,6 +980,8 @@ TEST_CASE("AppController shows the dashboard and tray while startup quota is pen
     const HWND dashboard = FindWindowW(L"JiStatsDashboardWindow", nullptr);
     const HWND settings = FindWindowExW(dashboard, nullptr, L"Button", L"&Settings...");
     const bool settingsDisabled = settings != nullptr && !IsWindowEnabled(settings);
+    const bool requested = app.dispatchTrayEventForTesting(TrayController::TestEvent::MenuPreferences);
+    const bool openedEarly = app.isDashboardShellDialogOpenForTesting(DashboardShellDialog::Preferences);
     releaseQuota.set_value();
 
     REQUIRE(startup.get());
@@ -993,6 +995,10 @@ TEST_CASE("AppController shows the dashboard and tray while startup quota is pen
     CHECK(trayShowHandled);
     CHECK(dashboardShown);
     CHECK(settingsDisabled);
+    CHECK(requested);
+    CHECK_FALSE(openedEarly);
+    CHECK(waitForCondition(
+        [&app] { return app.isDashboardShellDialogOpenForTesting(DashboardShellDialog::Preferences); }));
     CHECK(waitForCondition([settings]() { return settings != nullptr && IsWindowEnabled(settings) != FALSE; }));
     const auto ready = app.getDashboardViewModelForTesting();
     CHECK_FALSE(ready.startupPending);
@@ -4567,6 +4573,79 @@ TEST_CASE("Cursor quota history keeps one allowance across a database upgrade",
     }
 }
 
+TEST_CASE("Codex startup keeps matching windows in separate accounts and retains an unexpired sibling",
+          "[app][codex][quota_windows]") {
+    requireSqlite();
+    TempTestDatabase db;
+    const bool expired = GENERATE(false, true);
+    const auto now = std::time(nullptr);
+    const auto reset = now + (expired ? -10 : 3600);
+    const auto older = toUtcIso(now - 600);
+    for (auto key : {"openai.runtime_status", "other", "legacy"}) {
+        seedPersistedQuotaSnapshot(db.path(), "openai", key, "Codex", "openai_subscription_codex_local:interval",
+                                   "Codex", "interval", now - 60, 30, 100, 70);
+    }
+    {
+        StorageService storage;
+        REQUIRE(storage.init(db.path()));
+        REQUIRE(SettingsService(storage).setBool("runtime.openai_subscription_tracking_enabled", true));
+        // Identical interval rows exercise the seen set. The third account's interval spans a week
+        // and matches the first account's weekly values, but has no weekly copy of its own.
+        REQUIRE(storage
+                    .execute("UPDATE quota_snapshots SET window_start_utc=?,window_end_utc=? WHERE account_id IN "
+                             "(SELECT id FROM accounts WHERE account_key='legacy')",
+                             {toUtcIso(reset - 7 * 86400), toUtcIso(reset)})
+                    .success());
+        REQUIRE(storage
+                    .execute("INSERT INTO plans(account_id,plan_key,plan_type,display_name,quota_window,limit_value) "
+                             "SELECT id, 'openai_subscription_codex_local:weekly','subscription','Codex','weekly',100 "
+                             "FROM accounts WHERE account_key='openai.runtime_status'")
+                    .success());
+        REQUIRE(
+            storage
+                .execute(
+                    "INSERT INTO quota_snapshots(provider_id,account_id,plan_id,snapshot_time_utc,"
+                    "window_start_utc,window_end_utc,used_value,limit_value,remaining_value,confidence_tier,"
+                    "basis_summary,quota_dimension,is_reconciled) "
+                    "SELECT a.provider_id,a.id,p.id,?,?,?,30,100,70,'high','Codex','percent',0 FROM plans p "
+                    "JOIN accounts a ON p.account_id=a.id WHERE p.plan_key='openai_subscription_codex_local:weekly'",
+                    {older, toUtcIso(reset - 7 * 86400), toUtcIso(reset)})
+                .success());
+    }
+    AppController app;
+    std::promise<void> release;
+    const auto ready = release.get_future().share();
+    app.setBeforeRuntimePublicationForTesting([ready] { ready.wait(); });
+    app.setHeadlessForTesting(true);
+    app.setDatabasePathForTesting(db.path());
+    app.setProviderManagerForTesting(makeProviderManager(
+        {makeCurrentQuotaProvider("openai", "OpenAI", 45, 100, now, "interval", "openai_subscription_codex_local")}));
+    REQUIRE(app.init());
+    const auto cached = app.getDashboardViewModelForTesting();
+    REQUIRE(cached.providers.size() == 3);
+    for (const auto& provider : cached.providers) {
+        CAPTURE(provider.accountId);
+        const bool hasWeek = !expired && provider.accountId == "openai.runtime_status";
+        REQUIRE(provider.quotas.size() == (hasWeek ? 2 : 1));
+        CHECK(provider.quotas.front().windowType == "interval");
+        if (hasWeek) {
+            CHECK(provider.quotas.back().observationTime == older);
+            CHECK(provider.quotas.back().windowResetAt == reset);
+        }
+    }
+    release.set_value();
+    REQUIRE(waitForCondition([&] {
+        const auto live = app.getDashboardViewModelForTesting();
+        return live.providers.size() == 1 && !live.providers.front().quotas.empty() &&
+               live.providers.front().quotas.front().used == 45;
+    }));
+    const auto live = app.getDashboardViewModelForTesting();
+    REQUIRE(live.providers.front().quotas.size() == (expired ? 1 : 2));
+    if (!expired)
+        CHECK(live.providers.front().quotas.back().observationTime == older);
+    app.shutdown();
+}
+
 TEST_CASE("AppController keeps Cursor Auto ahead of API in cached quota", "[app][runtime][quota_history]") {
     requireSqlite();
     TempTestDatabase dbPath;
@@ -8065,16 +8144,18 @@ TEST_CASE("Claude status line keeps subscription windows separate from local act
     const std::string week = R"("seven_day":{"used_percentage":80,"resets_at":)" + std::to_string(now + 86400) + "}";
     const auto input = R"({"session_id":"private","rate_limits":{"five_hour":{"used_percentage":0,"resets_at":)" +
                        std::to_string(now + 3600) + "}," + week + "}}";
-    REQUIRE(ClaudeCodeAdapter::captureStatusLine(input) == "5h 100% left | 7d 20% left");
+    const auto savedAt = now - 60;
+    const auto first = std::chrono::system_clock::from_time_t(savedAt) + std::chrono::milliseconds(100);
+    REQUIRE(ClaudeCodeAdapter::captureStatusLine(input, first) == "5h 100% left | 7d 20% left");
     std::ifstream saved(home.path() / "jistats-limits.json");
     std::string data;
     std::getline(saved, data);
     saved.close();
     CHECK(data.find("private") == std::string::npos);
-    const auto savedAt = now - 60;
-    data.replace(data.find(':') + 1, data.find(',') - data.find(':') - 1, std::to_string(savedAt));
-    std::ofstream(home.path() / "jistats-limits.json") << data;
-    REQUIRE(ClaudeCodeAdapter::captureStatusLine(input) == "5h 100% left | 7d 20% left");
+    const auto writeTime = std::filesystem::last_write_time(home.path() / "jistats-limits.json");
+    REQUIRE(ClaudeCodeAdapter::captureStatusLine(input, first + std::chrono::milliseconds(200)) ==
+            "5h 100% left | 7d 20% left");
+    CHECK(std::filesystem::last_write_time(home.path() / "jistats-limits.json") == writeTime);
     CHECK(ClaudeCodeAdapter().fetchQuota().snapshotTime == savedAt);
     CHECK(ClaudeCodeAdapter().validateCredentials());
     TempTestDatabase db;
@@ -8097,20 +8178,31 @@ TEST_CASE("Claude status line keeps subscription windows separate from local act
     REQUIRE(metrics.size() == 1);
     CHECK(metrics.front().windowResetAt == now + 3600);
     CHECK(metrics.front().secondaryWindowResetAt == now + 86400);
+    const auto session =
+        R"({"rate_limits":{"five_hour":{"used_percentage":34,"resets_at":)" + std::to_string(now + 3600) + "}}}";
+    CHECK(ClaudeCodeAdapter::captureStatusLine(session, first + std::chrono::milliseconds(100)) == "5h 100% left");
+    REQUIRE(ClaudeCodeAdapter::captureStatusLine(session, first + std::chrono::milliseconds(400)) == "5h 66% left");
+    CHECK(ClaudeCodeAdapter::captureStatusLine(input, first) == "5h 66% left | 7d 20% left");
+    app.refreshRuntimeForTesting();
+    app.refreshRuntimeForTesting();
     app.shutdown();
     StorageService storage;
     REQUIRE(storage.init(db.path()));
     auto rows = storage.execute(
         "SELECT remaining_value FROM quota_snapshots WHERE quota_dimension='percent' ORDER BY remaining_value");
-    REQUIRE(rows.rowCount() == 2);
+    REQUIRE(rows.rowCount() == 3);
     CHECK(rows.getInt64(0, 0) == 20);
-    CHECK(rows.getInt64(1, 0) == 100);
+    CHECK(rows.getInt64(1, 0) == 66);
+    CHECK(rows.getInt64(2, 0) == 100);
     REQUIRE(ClaudeCodeAdapter::captureStatusLine(
                 R"({"rate_limits":{"five_hour":{"used_percentage":-1,"resets_at":1},)" + week + "}}") == "7d 20% left");
     const auto weekly = adapter->fetchQuota();
     REQUIRE(weekly.success);
-    CHECK(weekly.windowType == "weekly");
-    CHECK(weekly.secondaryLimit == 0);
+    CHECK(weekly.windowType == "interval");
+    CHECK(weekly.remaining == 66);
+    CHECK(weekly.secondaryRemaining == 20);
+    CHECK(weekly.snapshotSubsecondNs == 500000000);
+    CHECK(weekly.secondarySnapshotSubsecondNs == 100000000);
     for (const auto* missing : {"{}", R"({"rate_limits":{"five_hour":{"used_percentage":123,"resets_at":1}}})"}) {
         CHECK(ClaudeCodeAdapter::captureStatusLine(missing) == "Claude quota unavailable");
         const auto retained = adapter->fetchQuota();
@@ -8132,7 +8224,7 @@ TEST_CASE("Claude command writes only while saved tracking is enabled", "[app][c
     const auto path = home.path() / "jistats-limits.json";
     const auto input = R"({"rate_limits":{"five_hour":{"used_percentage":37,"resets_at":)" +
                        std::to_string(std::time(nullptr) + 3600) + "}}}";
-    CHECK(AppController::captureClaudeStatusLine(input) == "Claude tracking disabled");
+    CHECK(AppController::captureClaudeStatusLine(input) == "Claude settings unavailable. Retry shortly.");
     CHECK_FALSE(std::filesystem::exists(home.path() / "JiStats"));
     StorageService storage;
     REQUIRE(storage.init());
@@ -8142,7 +8234,31 @@ TEST_CASE("Claude command writes only while saved tracking is enabled", "[app][c
     REQUIRE(settings.setBool("runtime.claude_code_enabled", true));
     CHECK(AppController::captureClaudeStatusLine(input) == "5h 63% left");
     REQUIRE(std::filesystem::remove(path));
+    CHECK(AppController::captureClaudeStatusLine(std::string(30000, '[') + std::string(30000, ']')).empty());
+    CHECK_FALSE(std::filesystem::exists(path));
+    REQUIRE(storage.execute("ALTER TABLE settings RENAME TO unavailable").success());
+    CHECK(AppController::captureClaudeStatusLine(input) == "Claude settings unavailable. Retry shortly.");
+    CHECK_FALSE(std::filesystem::exists(path));
+    REQUIRE(storage.execute("ALTER TABLE unavailable RENAME TO settings").success());
+    // A waiting command must read consent after the peer releases the settings commit lock.
+    const auto filename = std::filesystem::path(storage.getDbPath());
+    const HANDLE database =
+        CreateFileW(filename.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(database != INVALID_HANDLE_VALUE);
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool identified = GetFileInformationByHandle(database, &info) != FALSE;
+    CloseHandle(database);
+    REQUIRE(identified);
+    const auto name = L"Global\\JiStats.ClaudeStatusLine." + std::to_wstring(info.dwVolumeSerialNumber) + L"." +
+                      std::to_wstring(info.nFileIndexHigh) + L"." + std::to_wstring(info.nFileIndexLow);
+    const std::unique_ptr<void, decltype(&CloseHandle)> commit(CreateMutexW(nullptr, TRUE, name.c_str()), CloseHandle);
+    REQUIRE(commit);
+    auto waiting = std::async(std::launch::async, [&] { return AppController::captureClaudeStatusLine(input); });
+    CHECK(waiting.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout);
     REQUIRE(settings.setBool("runtime.claude_code_enabled", false));
+    REQUIRE(ReleaseMutex(commit.get()));
+    CHECK(waiting.get() == "Claude tracking disabled");
     CHECK(AppController::captureClaudeStatusLine(input) == "Claude tracking disabled");
     CHECK_FALSE(std::filesystem::exists(path));
 }

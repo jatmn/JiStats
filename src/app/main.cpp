@@ -103,6 +103,8 @@ bool isBackgroundArgument(const std::wstring& arg) {
 }
 
 int runClaudeStatusLine() {
+    // An older invocation can still be waiting on stdin when a newer one finishes.
+    const auto captured = std::chrono::system_clock::now();
     std::string input;
     char chunk[4096];
     const HANDLE pipe = GetStdHandle(STD_INPUT_HANDLE);
@@ -119,7 +121,7 @@ int runClaudeStatusLine() {
             return 1;
         input.append(chunk, count);
     }
-    auto result = JiStats::AppController::captureClaudeStatusLine(input);
+    auto result = JiStats::AppController::captureClaudeStatusLine(input, captured);
     if (result.empty())
         return 1;
     result += "\n";

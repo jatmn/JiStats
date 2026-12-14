@@ -13,7 +13,7 @@ public:
     ~SettingsService();
 
     // Boolean settings
-    std::optional<bool> getBool(const std::string& key) const;
+    std::optional<bool> getBool(const std::string& key, std::optional<bool> missing = std::nullopt) const;
     bool setBool(const std::string& key, bool value);
 
     // Integer settings

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "providers/IProviderAdapter.hpp"
+#include <chrono>
 #include <memory>
 #include <string>
 
@@ -11,8 +12,12 @@ public:
     ClaudeCodeAdapter();
     ~ClaudeCodeAdapter() override;
 
+#ifdef _WIN32
     // Accept a Claude Code status line on stdin without starting the dashboard.
-    static std::string captureStatusLine(const std::string& input);
+    static std::string
+    captureStatusLine(const std::string& input,
+                      std::chrono::system_clock::time_point captured = std::chrono::system_clock::now());
+#endif
     static constexpr const char* limitsFileName = "jistats-limits.json";
     static constexpr const char* subscriptionSurface = "claude_subscription_statusline";
 

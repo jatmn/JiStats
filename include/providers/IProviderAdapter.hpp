@@ -92,6 +92,9 @@ struct QuotaResponse {
     std::string rawResponse;
     bool unavailable = false; // The configured account cannot supply quota.
     std::optional<int> snapshotSubsecondNs;
+    // Partial updates can retain a secondary observation from an earlier capture.
+    std::time_t secondarySnapshotTime = 0;
+    std::optional<int> secondarySnapshotSubsecondNs;
 };
 
 // Provider capability

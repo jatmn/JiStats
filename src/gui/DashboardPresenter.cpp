@@ -741,7 +741,8 @@ std::vector<ProviderQuotaRowData> buildProviderQuotaRows(const DashboardViewMode
         }
 
         for (const auto& quota : quotas) {
-            const std::string reading = baseLastSync + " (" + quotaSyncSourceLabel(quota) + ")";
+            const auto age = quota.observationTime.empty() ? baseLastSync : formatRuntimeTimeAgo(quota.observationTime);
+            const std::string reading = age + " (" + quotaSyncSourceLabel(quota) + ")";
             rows.push_back(ProviderQuotaRowData{
                 {providerLabel, providerState, quotaSourceLabel(quota),
                  isOpenAISubscriptionQuota(provider, quota) || quota.providerSurface == "claude_subscription_statusline"
@@ -973,8 +974,10 @@ std::string quotaResetLabel(std::time_t reset) {
     return reset > 0 ? "Resets " + formatResetTimeLabel(reset) : "Reset time unknown";
 }
 
-std::string quotaStatusLabel(const ProviderStatus& provider) {
-    const auto sync = parseRuntimeTimestamp(dashboardQuotaTime(provider));
+std::string quotaStatusLabel(const ProviderStatus& provider, const QuotaInfo& quota) {
+    const auto sync = parseRuntimeTimestamp(quota.observationTime.empty() || quota.secondaryRemainingPercentage >= 0
+                                                ? dashboardQuotaTime(provider)
+                                                : quota.observationTime);
     if (sync <= 0) {
         return provider.state == ProviderState::Live ? "Update time unknown"
                                                      : providerStateLabel(provider.state) + " / Update time unknown";
@@ -1009,7 +1012,7 @@ std::vector<UsageProgressSummary> buildUsageProgressSummaries(const DashboardVie
 
             UsageProgressSummary summary;
             summary.label = normalizedUsageSummaryLabel(provider, quota) + accountSuffix;
-            summary.status = quotaStatusLabel(provider);
+            summary.status = quotaStatusLabel(provider, quota);
             summary.percentage = static_cast<int>(std::clamp(quota.remainingPercentage, 0.0, 100.0) + 0.5);
             summary.overlayText = quotaWindowLabel(provider, quota, quota.windowType) + ": " +
                                   formatPercentageLabel(summary.percentage) + " remaining";
@@ -1070,6 +1073,7 @@ public:
     bool initialized = false;
     bool visible = true;
     bool shutdownRequested = false;
+    bool settingsRequested = false;
     std::string lastError;
     DashboardViewModel viewModel;
     std::function<void(const DashboardPreferences&)> preferencesChangedCallback;
@@ -7270,6 +7274,7 @@ void DashboardPresenter::requestClose() {
     {
         std::lock_guard<std::mutex> lock(pImpl->mutex);
         pImpl->shutdownRequested = true;
+        pImpl->settingsRequested = false;
         hwnd = pImpl->window;
     }
 
@@ -7364,9 +7369,13 @@ void DashboardPresenter::setOfflineDismissActionCallback(
 
 void DashboardPresenter::requestSettings() {
     std::lock_guard<std::mutex> lock(pImpl->mutex);
-    if (pImpl->window && !pImpl->viewModel.startupPending && !pImpl->shutdownRequested) {
-        PostMessageW(pImpl->window, WM_COMMAND, Impl::kMenuFileSettingsId, 0);
+    if (!pImpl->window || pImpl->shutdownRequested)
+        return;
+    if (pImpl->viewModel.startupPending) {
+        pImpl->settingsRequested = true;
+        return;
     }
+    PostMessageW(pImpl->window, WM_COMMAND, Impl::kMenuFileSettingsId, 0);
 }
 
 void DashboardPresenter::requestOfflineRetry() {
@@ -8252,6 +8261,10 @@ void DashboardPresenter::updateViewModel(const DashboardViewModel& viewModel) {
             current.failedPreferencesRequest = std::max(failedRequest, viewModel.failedPreferencesRequest);
         } else {
             current = viewModel;
+        }
+        if (pImpl->settingsRequested && !current.startupPending && pImpl->window && !pImpl->shutdownRequested) {
+            pImpl->settingsRequested = false;
+            PostMessageW(pImpl->window, WM_COMMAND, Impl::kMenuFileSettingsId, 0);
         }
     }
     render();

@@ -106,11 +106,11 @@ public:
 
 private:
     static bool skipWhitespace(const std::string& json, size_t& pos);
-    static bool parseValue(const std::string& json, size_t& pos, JsonValue& result);
+    static bool parseValue(const std::string& json, size_t& pos, JsonValue& result, unsigned depth);
     static bool parseString(const std::string& json, size_t& pos, std::string& result);
     static bool parseNumber(const std::string& json, size_t& pos, JsonValue& result);
-    static bool parseObject(const std::string& json, size_t& pos, JsonValue& result);
-    static bool parseArray(const std::string& json, size_t& pos, JsonValue& result);
+    static bool parseObject(const std::string& json, size_t& pos, JsonValue& result, unsigned depth);
+    static bool parseArray(const std::string& json, size_t& pos, JsonValue& result, unsigned depth);
     static bool parseLiteral(const std::string& json, size_t& pos, const std::string& literal);
 };
 

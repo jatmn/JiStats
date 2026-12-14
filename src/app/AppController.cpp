@@ -149,6 +149,7 @@ bool isProviderTrackingEnabled(
     return true;
 }
 
+constexpr wchar_t kClaudeProfileLockName[] = L"Global\\JiStats.ClaudeStatusLine.";
 constexpr wchar_t kCodexProfileLockName[] = L"Global\\JiStats.CodexAttribution.";
 constexpr wchar_t kMiniMaxProfileLockName[] = L"Global\\JiStats.MiniMaxCredentials.";
 
@@ -2380,6 +2381,18 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
         "    WHERE quota_snapshots.plan_id IS NULL OR quota_snapshots.plan_id NOT IN "
         "        (SELECT id FROM plans WHERE plan_key GLOB 'claude_subscription_statusline:*') "
         "    GROUP BY provider_id, account_id"
+        "), requested AS ("
+        "    SELECT latest.*, NULL AS older_plan FROM latest_provider_snapshots latest "
+        "    UNION ALL "
+        // A partial Codex event does not supersede a different, still-open window.
+        // Select the newest observation first so an expired replacement cannot revive an older plan.
+        "    SELECT q.provider_id, q.account_id, MAX(q.snapshot_time_utc), NULL, q.plan_id "
+        "    FROM quota_snapshots q JOIN plans plan ON plan.id = q.plan_id "
+        "    JOIN latest_provider_snapshots latest ON latest.provider_id = q.provider_id "
+        "        AND latest.account_id = q.account_id "
+        "    WHERE plan.plan_key GLOB 'openai_subscription_codex_local:*' "
+        "    GROUP BY q.provider_id, q.account_id, q.plan_id "
+        "    HAVING MAX(q.snapshot_time_utc) < latest.latest_snapshot_time"
         ") "
         "SELECT p.provider_key, "
         "       p.display_name, "
@@ -2395,10 +2408,11 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
         "       qs.confidence_tier, qs.window_end_utc, qs.window_start_utc, qs.account_id, "
         "       p.provider_key = 'openai' AND (pl.plan_key = 'openai_subscription_codex_local' "
         "           OR pl.plan_key GLOB 'openai_subscription_codex_local:*') AS codex_sample, a.account_key "
-        "FROM latest_provider_snapshots latest "
+        "FROM requested latest "
         "JOIN quota_snapshots qs "
         "  ON qs.provider_id = latest.provider_id AND qs.account_id = latest.account_id "
         " AND qs.snapshot_time_utc = COALESCE(latest.latest_claude_source_time, latest.latest_snapshot_time) "
+        " AND (latest.older_plan IS NULL OR (qs.plan_id = latest.older_plan AND qs.window_end_utc > ?2)) "
         "JOIN providers p ON p.id = qs.provider_id "
         "JOIN accounts a ON a.id = qs.account_id AND a.provider_id = p.id "
         "LEFT JOIN plans pl ON pl.id = qs.plan_id "
@@ -2414,7 +2428,7 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
         "ORDER BY p.display_name ASC, qs.snapshot_time_utc DESC, COALESCE(pl.display_name, '') ASC, "
         "         CASE WHEN codex_sample THEN qs.snapshot_subsecond_ns END DESC, "
         "         CASE WHEN codex_sample THEN -qs.id ELSE qs.id END;",
-        {kClaudeSourceDaySnapshotBasis});
+        {kClaudeSourceDaySnapshotBasis, formatTimeUtcIso(now)});
     if (!result.success() || result.rowCount() == 0) {
         return std::nullopt;
     }
@@ -2507,6 +2521,7 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
                                     result.getString(row, 5), used, limit, result.getString(row, 9), remaining);
         if (isCodexSample) {
             quota.providerSurface = "openai_subscription_codex_local";
+            quota.observationTime = snapshotTimeLabel;
             quota.windowStart = parseRuntimeTimestamp(result.getString(row, 11));
             quota.windowResetAt = codexResetAt;
         } else if (providerKey == "grok" || providerKey == "cursor" ||
@@ -2643,8 +2658,8 @@ ProviderState determineProviderState(const QuotaResponse& quota, std::time_t now
         return ProviderState::Unknown;
     }
 
-    if (quota.snapshotTime > 0 &&
-        isRuntimeTimestampStale(formatTimeUtc(quota.snapshotTime), now)) {
+    if ((quota.snapshotTime > 0 && isRuntimeTimestampStale(formatTimeUtc(quota.snapshotTime), now)) ||
+        (quota.secondarySnapshotTime > 0 && isRuntimeTimestampStale(formatTimeUtc(quota.secondarySnapshotTime), now))) {
         return ProviderState::Stale;
     }
 
@@ -2692,9 +2707,13 @@ bool isSubscriptionQuotaReading(const ProviderStatus& provider, const QuotaInfo&
     return false;
 }
 
-void retainLastKnownDashboardQuota(DashboardViewModel& next, const DashboardViewModel& previous) {
+void retainLastKnownDashboardQuota(DashboardViewModel& next, const DashboardViewModel& previous, std::time_t now) {
     for (auto& provider : next.providers) {
-        if (!provider.isEnabled || provider.state != ProviderState::Offline || !provider.quotas.empty()) {
+        const bool partialCodex = provider.providerKey == "openai" && provider.quotas.size() == 1 &&
+                                  provider.quotas.front().providerSurface == "openai_subscription_codex_local" &&
+                                  provider.quotas.front().secondaryRemainingPercentage < 0;
+        if (!provider.isEnabled ||
+            (!partialCodex && (provider.state != ProviderState::Offline || !provider.quotas.empty()))) {
             continue;
         }
 
@@ -2711,6 +2730,29 @@ void retainLastKnownDashboardQuota(DashboardViewModel& next, const DashboardView
         }
 
         const auto& previousQuota = prior->lastKnownQuota ? prior->lastKnownQuota->quotas : prior->quotas;
+        if (partialCodex) {
+            // Carry the other window through the first live publication without persisting a synthetic sample.
+            for (auto saved : previousQuota) {
+                if (saved.providerSurface != provider.quotas.front().providerSurface)
+                    continue;
+                if (saved.windowType == provider.quotas.front().windowType && saved.secondaryRemainingPercentage >= 0) {
+                    saved.windowType = saved.secondaryWindowType;
+                    saved.windowStart = saved.secondaryWindowStart;
+                    saved.windowResetAt = saved.secondaryWindowResetAt;
+                    saved.remainingPercentage = saved.secondaryRemainingPercentage;
+                    saved.remaining = static_cast<long long>(saved.remainingPercentage + 0.5);
+                    saved.used = 100 - saved.remaining;
+                    saved.usedPercentage = saved.percentage = 100 - saved.remainingPercentage;
+                }
+                if (saved.windowType == provider.quotas.front().windowType || saved.windowResetAt <= now)
+                    continue;
+                saved.secondaryWindowType.clear();
+                saved.secondaryRemainingPercentage = -1;
+                saved.secondaryWindowStart = saved.secondaryWindowResetAt = 0;
+                provider.quotas.push_back(std::move(saved));
+            }
+            continue;
+        }
         LastKnownQuotaReading reading;
         reading.lastSyncTime = prior->lastKnownQuota ? prior->lastKnownQuota->lastSyncTime : prior->lastSyncTime;
         for (const auto& quota : previousQuota) {
@@ -3234,7 +3276,8 @@ bool persistQuotaSnapshotRow(StorageService& storage, int providerId, int accoun
                "ORDER BY id DESC LIMIT 1) IS NOT CAST(? AS INTEGER);";
     } else if (percentageReading) {
         sql += " WHERE NOT EXISTS (SELECT 1 FROM quota_snapshots WHERE provider_id = ? AND account_id = ? "
-               "AND plan_id = ? AND snapshot_time_utc = ?);";
+               "AND plan_id = ? AND snapshot_time_utc = ? "
+               "AND snapshot_subsecond_ns IS CAST(NULLIF(?, '') AS INTEGER));";
     } else {
         sql += ");";
     }
@@ -3276,6 +3319,8 @@ bool persistQuotaSnapshotRow(StorageService& storage, int providerId, int accoun
         params.push_back(planId ? std::to_string(*planId) : std::string{});
         params.push_back(snapshotTimeUtc);
     }
+    if (kind == QuotaSnapshotKind::Percentage)
+        params.push_back(subsecond);
     if (claudeReading) {
         params.push_back(basisSummary);
         params.push_back(usedText);
@@ -3699,7 +3744,10 @@ DashboardViewModel buildDashboardViewModelFromResolvedProviderData(
                 status.detectionMessage = quota.error;
             }
             if (quota.success && quota.snapshotTime > 0) {
-                status.lastSyncTime = formatTimeUtc(quota.snapshotTime);
+                // A single timestamp for a pair must not overstate freshness of the retained window.
+                status.lastSyncTime = formatTimeUtc(quota.secondarySnapshotTime > 0
+                                                        ? std::min(quota.snapshotTime, quota.secondarySnapshotTime)
+                                                        : quota.snapshotTime);
             }
             if (shouldExposeQuotaSnapshot(quota)) {
                 const NormalizedQuotaValues normalizedValues = normalizeQuotaValues(quota);
@@ -3710,6 +3758,8 @@ DashboardViewModel buildDashboardViewModelFromResolvedProviderData(
                     normalizedValues.limit,
                     quotaConfidenceTierForResponse(status.providerKey, quota),
                     normalizedValues.remaining);
+                if (quota.snapshotTime > 0)
+                    quotaInfo.observationTime = formatTimeUtc(quota.snapshotTime);
                 quotaInfo.windowStart = quota.windowStart;
                 quotaInfo.windowResetAt = quota.windowEnd;
                 if (quota.secondaryLimit > 0) {
@@ -3730,6 +3780,8 @@ DashboardViewModel buildDashboardViewModelFromResolvedProviderData(
                         std::max<long long>(0, quota.secondaryUsed), std::max<long long>(0, quota.secondaryLimit),
                         quotaConfidenceTierForResponse(status.providerKey, quota),
                         std::max<long long>(0, quota.secondaryRemaining));
+                    if (quota.secondarySnapshotTime > 0)
+                        secondaryQuota.observationTime = formatTimeUtc(quota.secondarySnapshotTime);
                     secondaryQuota.windowResetAt = quota.secondaryWindowEnd;
                     secondaryQuota.providerSurface = quota.providerSurface;
                     status.quotas.push_back(std::move(secondaryQuota));
@@ -4422,10 +4474,13 @@ public:
                     reportSourceLabelForSurface(quota.providerSurface.empty() ? providerKey : quota.providerSurface) +
                     " (" + (secondaryQuota.windowType.empty() ? std::string("secondary") : secondaryQuota.windowType) +
                     " window)";
-                persistQuotaSnapshotRow(storageService, *providerId, *accountId, secondaryPlanId, snapshotTime,
-                                        secondaryQuota.windowStart, secondaryQuota.windowEnd, secondaryValues.used,
-                                        secondaryValues.limit, secondaryValues.remaining, confidenceTier,
-                                        secondaryBasisSummary, snapshotKind, quota.snapshotSubsecondNs);
+                const bool separateObservation = quota.secondarySnapshotTime > 0;
+                persistQuotaSnapshotRow(
+                    storageService, *providerId, *accountId, secondaryPlanId,
+                    separateObservation ? quota.secondarySnapshotTime : snapshotTime, secondaryQuota.windowStart,
+                    secondaryQuota.windowEnd, secondaryValues.used, secondaryValues.limit, secondaryValues.remaining,
+                    confidenceTier, secondaryBasisSummary, snapshotKind,
+                    separateObservation ? quota.secondarySnapshotSubsecondNs : quota.snapshotSubsecondNs);
             }
         }
 
@@ -7297,7 +7352,7 @@ public:
         viewModel.preferences = preferences;
         ProviderConnectivityUpdates connectivityUpdates;
         applyRecoveryPersistenceCycle(viewModel, preferences, now, refresh, connectivityUpdates);
-        retainLastKnownDashboardQuota(viewModel, currentViewModel);
+        retainLastKnownDashboardQuota(viewModel, currentViewModel, now);
         applyPersistedActivitySummaries(viewModel, now);
         applyDashboardOperationalStatus(viewModel);
         if (shouldRefreshAnalysisSurface()) {
@@ -7436,9 +7491,11 @@ public:
     }
 
     bool savePreferences(const DashboardPreferences& preferences) {
-        if (!storageAvailable ||
-            (!preferencesStorage.isOpen() && !preferencesStorage.init(storageService.getDbPath())) ||
-            !preferencesStorage.beginTransaction(StorageService::TransactionMode::Immediate)) {
+        if (!storageAvailable || (!preferencesStorage.isOpen() && !preferencesStorage.init(storageService.getDbPath())))
+            return false;
+        // Serialize the consent commit with status-line writers, including other processes.
+        const ProfileDatabaseLock lock(preferencesStorage.getDbPath(), kClaudeProfileLockName, 5000);
+        if (!lock.ownsLock() || !preferencesStorage.beginTransaction(StorageService::TransactionMode::Immediate)) {
             return false;
         }
 
@@ -7611,12 +7668,21 @@ std::string AppController::getStartupWarning() const {
            "Restart JiStats to create a fresh database.";
 }
 
-std::string AppController::captureClaudeStatusLine(const std::string& input) {
+std::string AppController::captureClaudeStatusLine(const std::string& input,
+                                                   std::chrono::system_clock::time_point captured) {
+    constexpr auto unavailable = "Claude settings unavailable. Retry shortly.";
     StorageService storage;
-    if (!storage.openDefaultReadOnly() ||
-        !SettingsService(storage).getBool(preference_keys::CLAUDE_CODE_ENABLED).value_or(false))
+    if (!storage.openDefaultReadOnly())
+        return unavailable;
+    const ProfileDatabaseLock lock(storage.getDbPath(), kClaudeProfileLockName, 1000);
+    if (!lock.ownsLock())
+        return unavailable;
+    const auto enabled = SettingsService(storage).getBool(preference_keys::CLAUDE_CODE_ENABLED, false);
+    if (!enabled)
+        return unavailable;
+    if (!*enabled)
         return "Claude tracking disabled";
-    return ClaudeCodeAdapter::captureStatusLine(input);
+    return ClaudeCodeAdapter::captureStatusLine(input, captured);
 }
 
 bool AppController::init(bool launchInBackground) {

@@ -343,6 +343,7 @@ struct QuotaInfo {
     bool hasUnknownGaps = false;
     std::time_t windowStart = 0;
     std::time_t secondaryWindowStart = 0;
+    std::string observationTime;
 };
 
 } // namespace JiStats
