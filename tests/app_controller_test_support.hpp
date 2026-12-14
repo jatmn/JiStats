@@ -232,6 +232,13 @@ class ControlledQuotaProviderAdapter final : public IProviderAdapter {
           quotaResponse_(std::move(quotaResponse)), releaseQuota_(std::move(releaseQuota)),
           firstBlockedFetch_(firstBlockedFetch), firstQuotaResponse_(std::move(firstQuotaResponse)) {}
 
+    bool hasDirectQuotaApiConfigured() const override {
+        return direct_;
+    }
+    void setDirectQuotaApiConfigured(bool value) {
+        direct_ = value;
+    }
+
     void setQuotaResponse(QuotaResponse response) {
         std::lock_guard<std::mutex> lock(quotaMutex_);
         quotaResponse_ = std::move(response);
@@ -298,6 +305,7 @@ class ControlledQuotaProviderAdapter final : public IProviderAdapter {
     std::shared_future<void> releaseQuota_;
     const int firstBlockedFetch_;
     const std::optional<QuotaResponse> firstQuotaResponse_;
+    bool direct_ = false;
     bool enabled_ = true;
     std::atomic<int> quotaFetchCount_{0};
     std::atomic<int> completedQuotaFetchCount_{0};

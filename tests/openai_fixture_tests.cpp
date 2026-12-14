@@ -14,6 +14,7 @@
 #include <windows.h>
 
 #include "providers/openai/OpenAIAdapter.hpp"
+#include "../src/providers/openai/CodexAccount.hpp"
 #include "temp_test_directory.hpp"
 
 using namespace JiStats;
@@ -588,13 +589,13 @@ TEST_CASE("OpenAI Codex rate-limit fixture parsing rejects malformed shapes", "[
         const CodexRateLimitSnapshot snapshot =
             OpenAIAdapter::parseCodexRateLimitFixtureFile("nonexistent/codex-rate-limit.json");
         REQUIRE_FALSE(snapshot.success);
-        REQUIRE(snapshot.error == "Failed to open Codex rate-limit fixture");
+        REQUIRE(snapshot.error == "Failed to open Codex rate-limit file");
     }
 
     {
         const CodexRateLimitSnapshot snapshot = parseTempCodexRateLimitFixture(R"json({ "rateLimits": [] })json");
         REQUIRE_FALSE(snapshot.success);
-        REQUIRE(snapshot.error == "Codex rate-limit fixture is missing a supported rate-limit payload");
+        REQUIRE(snapshot.error == "No supported account limits in this Codex file");
     }
 
     {
@@ -611,7 +612,7 @@ TEST_CASE("OpenAI Codex rate-limit fixture parsing rejects malformed shapes", "[
 }
 )json");
         REQUIRE_FALSE(snapshot.success);
-        REQUIRE(snapshot.error == "Codex rate-limit fixture has an invalid primary bucket");
+        REQUIRE(snapshot.error == "Codex rate-limit record has an invalid primary bucket");
     }
 
     {
@@ -629,7 +630,7 @@ TEST_CASE("OpenAI Codex rate-limit fixture parsing rejects malformed shapes", "[
 }
 )json");
         REQUIRE_FALSE(snapshot.success);
-        REQUIRE(snapshot.error == "Codex rate-limit fixture has an invalid primary bucket");
+        REQUIRE(snapshot.error == "Codex rate-limit record has an invalid primary bucket");
     }
 }
 
@@ -801,4 +802,129 @@ TEST_CASE("Codex keeps the account allowance when other limits arrive later", "[
     REQUIRE(quota.success);
     CHECK(quota.remaining == 83);
     CHECK(quota.windowEnd == 1767247200);
+}
+
+TEST_CASE("Codex account limits select account windows and discard unrelated fields", "[openai][codex][quota]") {
+    const auto read = [](const char* json) {
+        JsonValue result;
+        REQUIRE(JsonParser::parse(json, result));
+        return CodexAccount::mapLimits(result, 1800000000);
+    };
+    const auto quota = read(R"({
+        "rateLimits":{"limitId":"other","primary":{"usedPercent":99,"windowDurationMins":300,"resetsAt":1800003000}},
+        "rateLimitsByLimitId":{"codex":{"limitId":"codex",
+            "primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1800003000},
+            "secondary":{"usedPercent":43,"windowDurationMins":10080,"resetsAt":1800400000}}},
+        "ignored":"do not retain"})");
+    REQUIRE(quota.success);
+    CHECK(quota.providerSurface == "openai_subscription_codex_account");
+    CHECK(quota.remaining == 88);
+    CHECK(quota.secondaryRemaining == 57);
+    CHECK(quota.secondaryWindowType == "weekly");
+    CHECK(quota.snapshotTime == 1800000000);
+    CHECK(quota.rawResponse.empty());
+    const auto partial =
+        read(R"({"rateLimits":{"primary":{"usedPercent":87,"windowDurationMins":300,"resetsAt":1799999999},
+                  "secondary":{"usedPercent":0,"windowDurationMins":10080,"resetsAt":1800400000}}})");
+    REQUIRE(partial.success);
+    CHECK(partial.windowType == "weekly");
+    CHECK(partial.remaining == 100);
+    CHECK(partial.secondaryLimit == 0);
+    const auto undated = read(R"({"rateLimitsByLimitId":null,"rateLimits":{
+        "primary":{"usedPercent":12,"windowDurationMins":null,"resetsAt":null},
+        "secondary":{"usedPercent":21,"windowDurationMins":10080,"resetsAt":1800400000}}})");
+    REQUIRE(undated.success);
+    CHECK(undated.windowType == "weekly");
+    CHECK(undated.remaining == 79);
+    CHECK_FALSE(read(R"({"rateLimitsByLimitId":{"other":{}},
+                     "rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1800003000}}})")
+                    .success);
+    CHECK_FALSE(
+        read(
+            R"({"rateLimits":{"limitId":"other","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1800003000}}})")
+            .success);
+    CHECK_FALSE(read(R"({"rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1800000000}}})")
+                    .success);
+}
+
+TEST_CASE("Codex account errors distinguish failures without retaining server content", "[openai][codex][quota]") {
+    using CodexAccount::Failure;
+    const auto failure = GENERATE(Failure::InvalidPath, Failure::Launch, Failure::Disconnected, Failure::TimedOut,
+                                  Failure::Oversized, Failure::Protocol, Failure::InvalidRequest, Failure::Internal,
+                                  Failure::Rejected, Failure::Unsupported);
+    const auto quota = CodexAccount::mapLimits(failure, 1800000000);
+    CHECK_FALSE(quota.success);
+    CHECK(quota.snapshotTime == 1800000000);
+    CHECK(quota.providerSurface == "openai_subscription_codex_account");
+    CHECK_FALSE(quota.error.empty());
+    CHECK(quota.rawResponse.empty());
+    CHECK(quota.error.find("sign-in") == std::string::npos);
+    const auto bad = CodexAccount::mapLimits(JsonValue(std::string("private")), 1800000000);
+    CHECK_FALSE(bad.success);
+    CHECK(bad.error.find("supported account limits") != std::string::npos);
+    CHECK(bad.rawResponse.empty());
+}
+
+TEST_CASE("Codex classifies RPC errors by code without inferring sign-in status", "[openai][codex][quota]") {
+    const auto checkError = [](const std::string& code, const std::string& expected) {
+        CAPTURE(code);
+        JsonValue error;
+        REQUIRE(JsonParser::parse(R"({"message":"private","data":"private","code":)" + code + "}", error));
+        const auto quota = CodexAccount::mapLimits(CodexAccount::classifyRpcError(error), 1800000000);
+        CHECK_FALSE(quota.success);
+        CHECK(quota.rawResponse.empty());
+        CHECK(quota.error.find("private") == std::string::npos);
+        CHECK(quota.error.find("sign-in") == std::string::npos);
+        CHECK_THAT(quota.error, Catch::Matchers::ContainsSubstring(expected));
+    };
+    checkError("-32601", "unsupported");
+    for (const auto* code : {"-32700", "-32600", "-32602"})
+        checkError(code, "could not process the request");
+    checkError("-32603", "Internal Codex error");
+    checkError("-32099", "Codex rejected the request");
+    checkError(R"("-32603")", "Invalid Codex reply");
+}
+
+TEST_CASE("Codex account mode never executes a relative command or silently changes quota sources",
+          "[openai][codex][quota]") {
+    ScopedEnvironmentVariable cli("JISTATS_CODEX_EXE", "codex.exe");
+    TempFixtureDirectory directory;
+    directory.makeFile(
+        "sessions/rollout-active.jsonl",
+        R"({"rateLimits":{"primary":{"usedPercent":5,"windowDurationMins":300,"resetsAt":2000000000}}})");
+    ScopedEnvironmentVariable home("CODEX_HOME", directory.path().string());
+    OpenAIAdapter adapter;
+    CHECK(adapter.hasDirectQuotaApiConfigured());
+    const auto quota = adapter.fetchQuota();
+    CHECK_FALSE(quota.success);
+    CHECK_THAT(quota.error, Catch::Matchers::ContainsSubstring("JISTATS_CODEX_EXE"));
+    CHECK(quota.rawResponse.empty());
+}
+
+TEST_CASE("Codex account reports a missing executable as a launch failure", "[openai][codex][quota]") {
+    TempFixtureDirectory directory;
+    ScopedEnvironmentVariable cli("JISTATS_CODEX_EXE", (directory.path() / "codex.exe").string());
+    const auto quota = OpenAIAdapter().fetchQuota();
+    CHECK_FALSE(quota.success);
+    CHECK_THAT(quota.error, Catch::Matchers::ContainsSubstring("Cannot start Codex"));
+    CHECK(quota.rawResponse.empty());
+}
+
+TEST_CASE("Codex reader resolves HOME and filters session filenames", "[openai][codex][quota]") {
+    TempFixtureDirectory directory;
+    ScopedEnvironmentVariable codexHome("CODEX_HOME", "");
+    ScopedEnvironmentVariable userProfile("USERPROFILE", "");
+    ScopedEnvironmentVariable home("HOME", directory.path().string());
+    const auto sessions = directory.path() / ".codex" / "sessions";
+    REQUIRE(OpenAIAdapter::resolveCodexRolloutDirectory() == sessions.string());
+    CHECK_FALSE(OpenAIAdapter::isRolloutFilePath(sessions / "rollout-a.jsonl.tmp"));
+    CHECK(OpenAIAdapter::isRolloutFilePath(sessions / "rollout-a.jsonl"));
+    const auto contents = GENERATE(std::string(R"({"rateLimits":)"), std::string(R"({"payload":{"type":"other"}})"));
+    directory.makeFile(".codex/sessions/rollout-a.jsonl", contents);
+    OpenAIAdapter adapter;
+    const auto result = adapter.fetchQuota();
+    REQUIRE_FALSE(result.success);
+    CHECK(result.error.find("fixture") == std::string::npos);
+    const bool malformed = contents.back() == ':';
+    CHECK((result.error.find("Malformed") != std::string::npos) == malformed);
 }

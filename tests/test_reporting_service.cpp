@@ -487,22 +487,15 @@ TEST_CASE("ReportingService includeProviderQuotas false preserves source-label m
     TempTestDirectory tempDir("jistats_report");
     const std::filesystem::path outputPath = tempDir.path() / "without_quotas_source_labels.html";
 
-    service.setDashboardDataProvider([](DashboardViewModel& viewModel) {
+    const bool direct = GENERATE(false, true);
+    const std::string surface = direct ? "openai_subscription_codex_account" : "openai_subscription_codex_local";
+    service.setDashboardDataProvider([surface](DashboardViewModel& viewModel) {
         viewModel.appVersion = "1.0.0-test";
         viewModel.lastUpdateTime = "2026-04-18 00:01:00 UTC";
         viewModel.isOnline = true;
         viewModel.providers = {
-            makeProvider(
-                "openai",
-                "OpenAI",
-                {makeQuota(
-                    "Codex Local Pressure",
-                    25,
-                    100,
-                    "high",
-                    "openai_subscription_codex_local")}),
-            makeProvider("minimax", "MiniMax", {makeQuota("MiniMax Plan", 85, 500, "medium")})
-        };
+            makeProvider("openai", "OpenAI", {makeQuota("Codex Local Pressure", 25, 100, "high", surface)}),
+            makeProvider("minimax", "MiniMax", {makeQuota("MiniMax Plan", 85, 500, "medium")})};
         return true;
     });
 
@@ -514,11 +507,11 @@ TEST_CASE("ReportingService includeProviderQuotas false preserves source-label m
     ReportResult result = service.generateReport(request);
     REQUIRE(result.success);
     REQUIRE(result.metadata.providerSurfaces.size() == 1);
-    CHECK(result.metadata.providerSurfaces.front() == "openai_subscription_codex_local");
+    CHECK(result.metadata.providerSurfaces.front() == surface);
 
     const std::string html = readFileContents(outputPath);
     CHECK(html.find("Source Labels") != std::string::npos);
-    CHECK(html.find("OpenAI Codex-local") != std::string::npos);
+    CHECK(html.find(direct ? "OpenAI Codex account" : "OpenAI Codex-local") != std::string::npos);
     CHECK(html.find("<th>Source</th>") == std::string::npos);
     CHECK(html.find("Codex Local Pressure") == std::string::npos);
 }

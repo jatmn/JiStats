@@ -29,6 +29,9 @@ std::string displaySourceLabel(const std::string& providerSurface) {
     if (providerSurface == "openai_subscription_local") {
         return "OpenAI Local Observation";
     }
+    if (providerSurface == "openai_subscription_codex_account") {
+        return "OpenAI Codex account";
+    }
     if (providerSurface == "openai_subscription_codex_local") {
         return "OpenAI Codex-local";
     }

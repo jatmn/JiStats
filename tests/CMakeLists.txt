@@ -69,6 +69,7 @@ if(WIN32)
         ${CMAKE_SOURCE_DIR}/src/providers/minimax/MiniMaxAdapter.cpp
         ${CMAKE_SOURCE_DIR}/src/providers/minimax/MiniMaxLiveCapture.cpp
         ${CMAKE_SOURCE_DIR}/src/providers/openai/OpenAIAdapter.cpp
+        ${CMAKE_SOURCE_DIR}/src/providers/openai/CodexAccount.cpp
         ${CMAKE_SOURCE_DIR}/src/providers/openai/OpenAIExportImport.cpp
         ${CMAKE_SOURCE_DIR}/src/providers/openai/CodexLocalSqliteReader.cpp
         ${CMAKE_SOURCE_DIR}/src/providers/openai/CodexLocalUsageImporter.cpp

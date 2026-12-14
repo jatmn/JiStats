@@ -678,8 +678,9 @@ void applyProviderSurface(SourceFlags& flags, const std::string& providerSurface
         return;
     }
 
-    if (value == "minimax_subscription_coding_plan" || value == "minimax_subscription_token_plan" ||
-        value == "kimi_subscription_api" || value == "grok_subscription_api" || value == "cursor_subscription_api") {
+    if (value == "openai_subscription_codex_account" || value == "minimax_subscription_coding_plan" ||
+        value == "minimax_subscription_token_plan" || value == "kimi_subscription_api" ||
+        value == "grok_subscription_api" || value == "cursor_subscription_api") {
         flags.api = true;
     }
 }

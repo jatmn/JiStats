@@ -4,6 +4,7 @@
 #include "db/StorageService.hpp"
 #include "db/SettingsService.hpp"
 #include "platform/WindowsAppAssets.hpp"
+#include "providers/openai/OpenAIAdapter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -478,8 +479,7 @@ bool isExternalSubscriptionQuota(const QuotaInfo& quota) {
 }
 
 std::string normalizedQuotaPlanLabel(const ProviderStatus& provider, const QuotaInfo& quota) {
-    if (quota.providerSurface == "openai_subscription_codex_local" ||
-        quota.planName == "Codex Local Pressure") {
+    if (isCodexQuotaSurface(quota.providerSurface) || quota.planName == "Codex Local Pressure") {
         return "Subscription";
     }
     if (quota.providerSurface == "minimax_subscription_coding_plan" ||
@@ -530,8 +530,7 @@ std::string normalizedUsageSummaryLabel(const ProviderStatus& provider, const Qu
 }
 
 bool isOpenAISubscriptionQuota(const ProviderStatus& provider, const QuotaInfo& quota) {
-    return provider.providerKey == "openai" &&
-        quota.providerSurface == "openai_subscription_codex_local";
+    return provider.providerKey == "openai" && isCodexQuotaSurface(quota.providerSurface);
 }
 
 bool isMiniMaxCodingPlanQuota(const ProviderStatus& provider, const QuotaInfo& quota) {
@@ -591,6 +590,9 @@ double normalizedUsedPercentage(const QuotaInfo& quota) {
 std::string quotaSourceLabel(const QuotaInfo& quota) {
     if (quota.providerSurface == "claude_subscription_statusline")
         return "Claude status line";
+    if (quota.providerSurface == "openai_subscription_codex_account") {
+        return "Codex account";
+    }
     if (quota.isBackfilled) {
         return "Backfilled";
     }
@@ -631,24 +633,24 @@ std::string providerQuotaUsedValue(const QuotaInfo& quota) {
 }
 
 std::string providerQuotaLimitValue(const QuotaInfo& quota) {
-    if (quota.providerSurface == "openai_subscription_codex_local" ||
-        quota.providerSurface == "kimi_subscription_api" || quota.providerSurface == "claude_subscription_statusline" ||
-        isExternalSubscriptionQuota(quota)) {
+    if (isCodexQuotaSurface(quota.providerSurface) || quota.providerSurface == "kimi_subscription_api" ||
+        quota.providerSurface == "claude_subscription_statusline" || isExternalSubscriptionQuota(quota)) {
         return "100%";
     }
     return formatOptionalNumber(quota.limit);
 }
 
 std::string providerQuotaRemainingValue(const QuotaInfo& quota) {
-    if (quota.providerSurface == "openai_subscription_codex_local" ||
-        quota.providerSurface == "kimi_subscription_api" || quota.providerSurface == "claude_subscription_statusline" ||
-        isExternalSubscriptionQuota(quota)) {
+    if (isCodexQuotaSurface(quota.providerSurface) || quota.providerSurface == "kimi_subscription_api" ||
+        quota.providerSurface == "claude_subscription_statusline" || isExternalSubscriptionQuota(quota)) {
         return formatPercentageLabel(quota.remainingPercentage);
     }
     return formatOptionalNumber(quota.remaining);
 }
 
 std::string quotaSyncSourceLabel(const QuotaInfo& quota) {
+    if (quota.providerSurface == "openai_subscription_codex_account")
+        return "Codex account";
     if (quota.providerSurface == "openai_api_import" || quota.providerSurface == "minimax_subscription_coding_plan" ||
         quota.providerSurface == "minimax_subscription_token_plan" ||
         quota.providerSurface == "kimi_subscription_api" || isExternalSubscriptionQuota(quota)) {
@@ -725,24 +727,30 @@ std::vector<ProviderQuotaRowData> buildProviderQuotaRows(const DashboardViewMode
             : "Disabled";
         const auto& lastSync = dashboardQuotaTime(provider);
         const std::string baseLastSync = lastSync.empty() ? "Pending" : formatRuntimeTimeAgo(lastSync);
+        // Account failures are fixed messages. Keep the cause visible even
+        // when the previous balance is retained.
+        const bool accountFailure = provider.quotaSource == "openai_subscription_codex_account" &&
+                                    provider.state == ProviderState::Offline && !provider.detectionMessage.empty();
         const std::string providerLabel = providerQuotaDisplayLabel(provider, providerCounts);
 
         const auto& quotas = dashboardQuotas(provider);
         if (quotas.empty()) {
-            rows.push_back(ProviderQuotaRowData{{providerLabel, providerState,
-                                                 (provider.providerKey == "grok" || provider.providerKey == "cursor") &&
-                                                         !provider.detectionMessage.empty()
-                                                     ? provider.detectionMessage
-                                                     : "(no quota data)",
-                                                 "", "", "", "", "", baseLastSync},
-                                                provider.providerKey,
-                                                provider.accountId});
+            rows.push_back(
+                ProviderQuotaRowData{{providerLabel, providerState,
+                                      (provider.providerKey == "grok" || provider.providerKey == "cursor") &&
+                                              !provider.detectionMessage.empty()
+                                          ? provider.detectionMessage
+                                          : "(no quota data)",
+                                      "", "", "", "", "", accountFailure ? provider.detectionMessage : baseLastSync},
+                                     provider.providerKey,
+                                     provider.accountId});
             continue;
         }
 
         for (const auto& quota : quotas) {
             const auto age = quota.observationTime.empty() ? baseLastSync : formatRuntimeTimeAgo(quota.observationTime);
-            const std::string reading = age + " (" + quotaSyncSourceLabel(quota) + ")";
+            const std::string reading = (accountFailure ? provider.detectionMessage + " / " : "") + age + " (" +
+                                        quotaSyncSourceLabel(quota) + ")";
             rows.push_back(ProviderQuotaRowData{
                 {providerLabel, providerState, quotaSourceLabel(quota),
                  isOpenAISubscriptionQuota(provider, quota) || quota.providerSurface == "claude_subscription_statusline"

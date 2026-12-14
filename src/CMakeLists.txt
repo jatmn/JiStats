@@ -19,6 +19,7 @@ set(JISTATS_SOURCES
     providers/minimax/MiniMaxAdapter.cpp
     providers/minimax/MiniMaxLiveCapture.cpp
     providers/openai/OpenAIAdapter.cpp
+    providers/openai/CodexAccount.cpp
     providers/openai/OpenAIExportImport.cpp
     providers/openai/CodexLocalSqliteReader.cpp
     providers/openai/CodexLocalUsageImporter.cpp

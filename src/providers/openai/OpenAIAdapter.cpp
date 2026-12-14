@@ -1,5 +1,6 @@
 #include "providers/openai/OpenAIAdapter.hpp"
 #include "core/JsonParser.hpp"
+#include "CodexAccount.hpp"
 #include "db/StorageService.hpp"
 #include <algorithm>
 #include <chrono>
@@ -210,10 +211,8 @@ bool tryParseUsageEvent(const JsonValue& eventJson, const std::string& filePath,
     return true;
 }
 
-bool tryParseCodexRateLimitBucket(
-    const JsonValue& object,
-    const char* bucketKey,
-    CodexRateLimitBucket& bucket) {
+bool tryParseCodexRateLimitBucket(const JsonValue& object, const char* bucketKey, CodexRateLimitBucket& bucket,
+                                  bool allowUndated = false) {
     const JsonValue* bucketValue = object.getMember(bucketKey);
     if (!bucketValue || bucketValue->isNull()) {
         bucket = {};
@@ -243,6 +242,13 @@ bool tryParseCodexRateLimitBucket(
         resetsAtValue = bucketValue->getMember("resets_at");
     }
 
+    // The app-server schema allows null timestamps and durations. Keep a
+    // complete sibling, but never invent the missing window boundaries.
+    if (allowUndated &&
+        (!windowDurationValue || windowDurationValue->isNull() || !resetsAtValue || resetsAtValue->isNull())) {
+        bucket = {};
+        return true;
+    }
     if (!usedPercentValue || !tryGetFiniteNumber(*usedPercentValue, usedPercent) || usedPercent > 100 ||
         usedPercent < 0.0 || !windowDurationValue || !tryGetIntegralNumber(*windowDurationValue, windowDurationMins) ||
         windowDurationMins <= 0 || windowDurationMins > std::numeric_limits<int>::max() || !resetsAtValue ||
@@ -315,6 +321,19 @@ std::time_t tryExtractCodexEventTimestamp(const JsonValue& root, std::optional<i
     return tryParseUtcZuluTimestamp(timestampValue->getString(), parsed, subsecond) ? parsed : 0;
 }
 
+// The app server may include model-specific buckets alongside the account limit.
+// When a populated map is present, only its Codex entry represents the account.
+const JsonValue* accountWindows(const JsonValue& result) {
+    const auto* buckets = result.getMember("rateLimitsByLimitId");
+    if (buckets && !buckets->isNull()) {
+        if (!buckets->isObject())
+            return nullptr;
+        if (!buckets->getObject().empty())
+            return buckets->getMember("codex");
+    }
+    return result.getMember("rateLimits");
+}
+
 bool tryExtractCodexRateLimitObject(
     const JsonValue& root,
     const JsonValue*& rateLimitsObject,
@@ -353,13 +372,15 @@ bool tryExtractCodexRateLimitObject(
 bool tryParseCodexRateLimitSnapshot(const JsonValue& rateLimitsObject, const std::string& sourceType,
                                     const std::string& sourcePath, std::time_t eventTime,
                                     CodexRateLimitSnapshot& snapshot) {
-    if (!tryParseCodexRateLimitBucket(rateLimitsObject, "primary", snapshot.primary)) {
-        snapshot.error = "Codex rate-limit fixture has an invalid primary bucket";
+    if (!tryParseCodexRateLimitBucket(rateLimitsObject, "primary", snapshot.primary,
+                                      sourceType == "codex_app_server")) {
+        snapshot.error = "Codex rate-limit record has an invalid primary bucket";
         return false;
     }
 
-    if (!tryParseCodexRateLimitBucket(rateLimitsObject, "secondary", snapshot.secondary)) {
-        snapshot.error = "Codex rate-limit fixture has an invalid secondary bucket";
+    if (!tryParseCodexRateLimitBucket(rateLimitsObject, "secondary", snapshot.secondary,
+                                      sourceType == "codex_app_server")) {
+        snapshot.error = "Codex rate-limit record has an invalid secondary bucket";
         return false;
     }
 
@@ -386,7 +407,7 @@ bool tryParseCodexRateLimitSnapshot(const JsonValue& rateLimitsObject, const std
         } else if (planType->isString()) {
             snapshot.planType = planType->getString();
         } else {
-            snapshot.error = "Codex rate-limit fixture has an invalid plan_type";
+            snapshot.error = "Codex rate-limit record has an invalid plan_type";
             return false;
         }
     }
@@ -398,7 +419,7 @@ bool tryParseCodexRateLimitSnapshot(const JsonValue& rateLimitsObject, const std
         } else if (reachedType->isString()) {
             snapshot.reachedType = reachedType->getString();
         } else {
-            snapshot.error = "Codex rate-limit fixture has an invalid rateLimitReachedType";
+            snapshot.error = "Codex rate-limit record has an invalid rateLimitReachedType";
             return false;
         }
     }
@@ -440,12 +461,16 @@ bool sameCodexUsage(const CodexTokenUsageSnapshot& left, const CodexTokenUsageSn
            left.reasoningOutputTokens == right.reasoningOutputTokens;
 }
 
-bool isRolloutFilePath(const std::filesystem::path& path) {
+} // namespace
+
+bool OpenAIAdapter::isRolloutFilePath(const std::filesystem::path& path) {
     const std::string filename = path.filename().string();
     return filename.size() >= 14 &&
         filename.rfind("rollout-", 0) == 0 &&
         path.extension() == ".jsonl";
 }
+
+namespace {
 
 bool shouldReplaceCodexSnapshot(
     const CodexRateLimitSnapshot& candidate,
@@ -605,19 +630,74 @@ bool tryMapCodexSnapshotToQuotaResponse(
         response.secondaryRemaining = response.secondaryLimit - response.secondaryUsed;
         response.secondaryWindowType = windowType(snapshot.secondary.windowDurationMinutes);
     }
-    response.providerSurface = "openai_subscription_codex_local";
+    response.providerSurface = snapshot.sourceType == "codex_app_server" ? "openai_subscription_codex_account"
+                                                                         : "openai_subscription_codex_local";
     response.rawResponse = snapshot.rawResponse;
     return true;
 }
 
 } // namespace
 
+QuotaResponse CodexAccount::mapLimits(const Reply& reply, std::time_t observed) {
+    QuotaResponse quota;
+    quota.providerSurface = "openai_subscription_codex_account";
+    quota.snapshotTime = observed;
+    if (const auto* failure = std::get_if<Failure>(&reply)) {
+        switch (*failure) {
+            case Failure::InvalidPath:
+                quota.error = "Set JISTATS_CODEX_EXE to the full path of codex.exe";
+                break;
+            case Failure::Launch:
+                quota.error = "Cannot start Codex. Check the selected executable";
+                break;
+            case Failure::Disconnected:
+                quota.error = "Codex closed the connection before replying";
+                break;
+            case Failure::TimedOut:
+                quota.error = "Codex timed out. Check your connection and retry";
+                break;
+            case Failure::Oversized:
+                quota.error = "Codex reply exceeded 256 KiB";
+                break;
+            case Failure::Protocol:
+                quota.error = "Invalid Codex reply. Check the CLI version";
+                break;
+            case Failure::InvalidRequest:
+                quota.error = "Codex could not process the request. Check the CLI version";
+                break;
+            case Failure::Internal:
+                quota.error = "Internal Codex error. Retry shortly";
+                break;
+            case Failure::Rejected:
+                quota.error = "Codex rejected the request";
+                break;
+            case Failure::Unsupported:
+                quota.error = "Codex command unsupported. Update the CLI";
+                break;
+        }
+        return quota;
+    }
+
+    const auto* limits = accountWindows(std::get<JsonValue>(reply));
+    CodexRateLimitSnapshot snapshot;
+    if (!limits || !tryParseCodexRateLimitSnapshot(*limits, "codex_app_server", {}, observed, snapshot)) {
+        quota.error = "Codex reported no supported account limits";
+        return quota;
+    }
+    if (snapshot.primary.resetsAt <= observed)
+        snapshot.primary = {};
+    if (snapshot.secondary.resetsAt <= observed)
+        snapshot.secondary = {};
+    if (!tryMapCodexSnapshotToQuotaResponse(snapshot, quota))
+        quota.error = "Codex returned expired limits. Retry shortly";
+    return quota;
+}
+
 // Private implementation (PImpl) for OpenAIAdapter
 struct OpenAIAdapter::Impl {
     bool enabled_ = true;
     std::mutex rolloutQuotaMutex;
     RolloutQuotaCache rolloutQuotaCache;
-    // Future: store API key, organization, endpoints, etc.
 };
 
 OpenAIAdapter::OpenAIAdapter(const std::string& apiKey, const std::string& groupId)
@@ -639,10 +719,22 @@ UsageResponse OpenAIAdapter::fetchUsage(std::time_t from, std::time_t to) {
     return resp;
 }
 
+bool OpenAIAdapter::hasDirectQuotaApiConfigured() const {
+    return !CodexAccount::configuredExecutable().empty();
+}
+
 QuotaResponse OpenAIAdapter::fetchQuota() {
     QuotaResponse q;
-    const std::string rolloutDirectory = resolveCodexRolloutDirectoryImpl();
+    const auto configured = CodexAccount::configuredExecutable();
+    if (!configured.empty()) {
+        q.providerSurface = "openai_subscription_codex_account";
+        if (!isEnabled())
+            return q;
+        const auto result = CodexAccount::readLimits(configured);
+        return CodexAccount::mapLimits(result, std::time(nullptr));
+    }
     std::lock_guard<std::mutex> lock(pImpl->rolloutQuotaMutex);
+    const std::string rolloutDirectory = resolveCodexRolloutDirectoryImpl();
     if (rolloutDirectory.empty()) {
         pImpl->rolloutQuotaCache.clear();
         q.success = false;
@@ -738,12 +830,13 @@ CodexRateLimitSnapshot readRolloutQuota(const std::string& filePath, std::option
 
     std::ifstream in(filePath, std::ios::binary);
     if (!in.is_open()) {
-        snapshot.error = "Failed to open Codex rate-limit fixture";
+        snapshot.error = "Failed to open Codex rate-limit file";
         return snapshot;
     }
 
     // Live rollouts are JSONL. Only the standalone fixture reader also accepts pretty-printed JSON.
     CodexRateLimitSnapshot latestSnapshot;
+    bool malformedLimitLine = false;
     std::string line;
     std::size_t consumed = 0;
     while (std::getline(in, line)) {
@@ -754,6 +847,7 @@ CodexRateLimitSnapshot readRolloutQuota(const std::string& filePath, std::option
         }
         JsonValue lineRoot;
         if (!JsonParser::parse(line, lineRoot)) {
+            malformedLimitLine = true;
             continue;
         }
 
@@ -783,7 +877,8 @@ CodexRateLimitSnapshot readRolloutQuota(const std::string& filePath, std::option
     }
 
     if (snapshot.error.empty()) {
-        snapshot.error = "Codex rate-limit fixture is missing a supported rate-limit payload";
+        snapshot.error =
+            malformedLimitLine ? "Malformed Codex rate-limit record" : "No supported account limits in this Codex file";
     }
     return snapshot;
 }
@@ -823,7 +918,7 @@ CodexRateLimitSnapshot readLatestRolloutQuota(const std::string& directoryPath, 
             continue;
         }
 
-        if (!it->is_regular_file(ec) || ec || !isRolloutFilePath(it->path())) {
+        if (!OpenAIAdapter::isRolloutFilePath(it->path()) || !it->is_regular_file(ec) || ec) {
             ec.clear();
             continue;
         }
