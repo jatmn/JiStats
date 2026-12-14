@@ -8,7 +8,7 @@ The default uses local session files. For a current account check, sign in to th
 
 With both options on, JiStats starts that executable in the background and sends [the Codex app server](https://learn.chatgpt.com/docs/app-server) an initialization handshake and `account/rateLimits/read` over standard input. The CLI uses its own sign-in and may contact OpenAI. JiStats does not send prompts or read authentication files. It selects the Codex account bucket and stores percentages and window times under the same local Codex profile. Do not combine different sign-ins in a single JiStats profile. This cannot identify individual ChatGPT logins or measure all ChatGPT limits.
 
-The check uses the shared five-minute polling budget, which extends to 30 minutes after stable results. A known reset permits a fresh check. The reply has an eight-second deadline and a 256 KiB limit per response. If the CLI is unavailable, check the path and sign-in. JiStats keeps any last known reading separate from a successful refresh. Rollouts still supply throughput.
+The check uses the shared five-minute polling budget, which extends to 30 minutes after stable results. A known reset permits a fresh check. The reply has an eight-second deadline and a 256 KiB limit per response. Provider Details distinguishes path, launch, timeout, connection, response size, protocol, sign-in and unsupported limit errors. JiStats uses fixed messages and discards the server’s error text. JiStats keeps any last known reading separate from a successful refresh. Rollouts still supply throughput.
 
 ## Sources and boundaries
 

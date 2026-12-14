@@ -1972,6 +1972,54 @@ TEST_CASE("AppController skips new quota requests after Settings dequeues an opt
     CHECK(settings.getBool("runtime.openai_subscription_tracking_enabled") == false);
 }
 
+TEST_CASE("An opt-out during a direct Codex read discards the pending result", "[app][polling][inflight_quota]") {
+    requireSqlite();
+    TempTestDatabase db;
+    seedStartupPreferences(db.path(), false, false, true);
+    TempTestDirectory home("codex-inflight");
+    ScopedEnvironmentVariable codexHome("CODEX_HOME", home.path().string());
+    const auto now = std::time(nullptr);
+    std::promise<void> release;
+    auto adapter = std::make_shared<ControlledQuotaProviderAdapter>(
+        "openai", "OpenAI", makeQuotaResponse(now, 23, 100, "interval", "openai_subscription_codex_account"),
+        release.get_future().share());
+    adapter->setDirectQuotaApiConfigured(true);
+    auto manager = std::make_shared<ProviderManager>();
+    manager->addProvider(adapter);
+    ScopedTrayTestHandler tray([](TrayController::TestOperation, TrayStatus, const std::string&,
+                                  std::string&) -> std::optional<bool> { return true; });
+    AppController app;
+    app.setDisableTaskbarForTesting(true);
+    app.setDatabasePathForTesting(db.path());
+    app.setProviderManagerForTesting(manager);
+    REQUIRE(app.init());
+    REQUIRE(waitForCondition([&] { return adapter->getQuotaFetchCount() == 1; }));
+    REQUIRE(app.dispatchDashboardShellCommandForTesting(DashboardShellCommand::FileSettings));
+    HWND checkbox = nullptr;
+    REQUIRE(waitForCondition([&] {
+        checkbox = GetDlgItem(settingsPage(FindWindowW(L"JiStatsPreferencesWindow", nullptr)), 1102);
+        return checkbox && SendMessageW(checkbox, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    }));
+    REQUIRE(app.selectDashboardPreferencesTabForTesting(1));
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(checkbox) && IsWindowEnabled(checkbox); }));
+    // A real click queues the edit synchronously, even while the refresh holds the runtime lock.
+    SendMessageW(checkbox, BM_CLICK, 0, 0);
+    const bool disabled = !app.getDashboardViewModelForTesting().preferences.openaiSubscriptionTrackingEnabled;
+    const bool blocked = adapter->getCompletedQuotaFetchCount() == 0;
+    release.set_value();
+    REQUIRE(disabled);
+    REQUIRE(blocked);
+    StorageService storage;
+    REQUIRE(storage.init(db.path()));
+    REQUIRE(waitForCondition(
+        [&] { return SettingsService(storage).getBool("runtime.openai_subscription_tracking_enabled") == false; },
+        std::chrono::seconds(5)));
+    app.shutdown();
+    const auto rows = storage.execute("SELECT COUNT(*) FROM quota_snapshots");
+    REQUIRE(rows.success());
+    CHECK(rows.getInt(0, 0) == 0);
+}
+
 TEST_CASE("AppController dashboard shell menu opens settings help and about windows", "[app][shell]") {
     auto providerManager = std::make_shared<ProviderManager>();
     ScopedTrayTestHandler handler([](TrayController::TestOperation,
@@ -3921,16 +3969,17 @@ TEST_CASE("AppController refreshes OpenAI Codex quotas when the local rollout sn
 
     TempTestDatabase dbPath;
     TempTestDirectory userProfileRoot("jistats_codex_refresh");
-    const auto rolloutPath =
-        userProfileRoot.path() / ".codex" / "sessions" / "2026" / "04" / "19" / "rollout-live.jsonl";
+    const bool fallback = GENERATE(false, true);
+    const auto rolloutPath = userProfileRoot.path() / ".codex" / "sessions" / "2026" / "04" / "19" /
+                             (fallback ? "rollout-a.jsonl" : "rollout-live.jsonl");
     const std::time_t now = std::time(nullptr);
 
     if (GENERATE(true, false)) {
         writeCodexRolloutFile(rolloutPath, 25.0, now, now + (5 * 3600));
     }
-    ScopedEnvironmentVariable codexHome(
-        "CODEX_HOME",
-        (userProfileRoot.path() / ".codex").string());
+    ScopedEnvironmentVariable codexHome("CODEX_HOME", fallback ? "" : (userProfileRoot.path() / ".codex").string());
+    ScopedEnvironmentVariable profile("USERPROFILE", "");
+    ScopedEnvironmentVariable home("HOME", userProfileRoot.path().string());
 
     auto openaiProvider = std::make_shared<ControlledQuotaProviderAdapter>(
         "openai", "OpenAI", makeQuotaResponse(now, 25, 100, "interval", "openai_subscription_codex_local"));
@@ -5108,12 +5157,12 @@ TEST_CASE("AppController surfaces Kimi provider-exact quota windows as remaining
     CHECK(interval.getInt64(0, 1) == 36);
 }
 
-TEST_CASE("Codex startup restores only the configured source even when a different source is newer",
+TEST_CASE("Codex startup restores only the configured source even when a different source is still open",
           "[app][codex][quota_windows]") {
     requireSqlite();
     TempTestDatabase db;
     const bool direct = GENERATE(false, true);
-    const bool sameSecond = GENERATE(false, true);
+    const int inactiveAge = GENERATE(30, 60, 90);
     const std::string local = "openai_subscription_codex_local";
     const std::string account = "openai_subscription_codex_account";
     const auto& active = direct ? account : local;
@@ -5132,12 +5181,12 @@ TEST_CASE("Codex startup restores only the configured source even when a differe
                              {inactive + ":weekly"})
                     .success());
         REQUIRE(storage
-                    .execute("INSERT INTO quota_snapshots(provider_id,account_id,plan_id,snapshot_time_utc,"
-                             "window_start_utc,window_end_utc,used_value,limit_value,remaining_value,confidence_tier) "
-                             "SELECT a.provider_id,a.id,p.id,?,?,?,65,100,35,'high' FROM plans p "
-                             "JOIN accounts a ON p.account_id=a.id WHERE p.plan_key=?",
-                             {toUtcIso(now - (sameSecond ? 60 : 30)), toUtcIso(now - 7200), toUtcIso(now + 3600),
-                              inactive + ":weekly"})
+                    .execute(
+                        "INSERT INTO quota_snapshots(provider_id,account_id,plan_id,snapshot_time_utc,"
+                        "window_start_utc,window_end_utc,used_value,limit_value,remaining_value,confidence_tier) "
+                        "SELECT a.provider_id,a.id,p.id,?,?,?,65,100,35,'high' FROM plans p "
+                        "JOIN accounts a ON p.account_id=a.id WHERE p.plan_key=?",
+                        {toUtcIso(now - inactiveAge), toUtcIso(now - 7200), toUtcIso(now + 3600), inactive + ":weekly"})
                     .success());
     }
     AppController app;
@@ -5157,6 +5206,52 @@ TEST_CASE("Codex startup restores only the configured source even when a differe
     REQUIRE(cached.providers.front().quotas.size() == 1);
     CHECK(cached.providers.front().quotas.front().providerSurface == active);
     CHECK(cached.providers.front().quotas.front().remaining == 70);
+    app.shutdown();
+}
+
+TEST_CASE("A partial Codex refresh retains only the open complement of a previous pair",
+          "[app][quota_windows][pair_refresh]") {
+    requireSqlite();
+    TempTestDatabase db;
+    seedStartupPreferences(db.path(), false, false, true);
+    const bool weekly = GENERATE(false, true);
+    const auto now = std::time(nullptr);
+    const std::string surface = "openai_subscription_codex_local";
+    auto pair = makeQuotaResponse(now, 10, 100, "interval", surface);
+    pair.windowEnd = now + 3600;
+    pair.secondaryWindowType = "weekly";
+    pair.secondaryWindowEnd = now + 7200;
+    pair.secondaryLimit = 100;
+    pair.secondaryUsed = 40;
+    pair.secondaryRemaining = 60;
+    auto adapter = std::make_shared<ControlledQuotaProviderAdapter>("openai", "OpenAI", pair);
+    auto manager = std::make_shared<ProviderManager>();
+    manager->addProvider(adapter);
+    AppController app;
+    app.setHeadlessForTesting(true);
+    app.setDatabasePathForTesting(db.path());
+    app.setProviderManagerForTesting(manager);
+    REQUIRE(app.init());
+    app.refreshRuntimeForTesting();
+    auto partial = makeQuotaResponse(now + 1, 20, 100, weekly ? "weekly" : "interval", surface);
+    partial.windowEnd = weekly ? pair.secondaryWindowEnd : pair.windowEnd;
+    adapter->setQuotaResponse(partial);
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        app.refreshRuntimeForTesting();
+        const auto dashboard = app.getDashboardViewModelForTesting();
+        const auto* provider = findProviderStatus(dashboard, "openai");
+        REQUIRE(provider);
+        REQUIRE(provider->quotas.size() == 2);
+        CHECK(provider->quotas[0].windowType == partial.windowType);
+        CHECK(provider->quotas[0].remaining == 80);
+        const auto& saved = provider->quotas[1];
+        CHECK(saved.windowType == (weekly ? "interval" : "weekly"));
+        CHECK(saved.remaining == (weekly ? 90 : 60));
+        CHECK(saved.secondaryRemainingPercentage == -1);
+        CHECK(saved.secondaryWindowType.empty());
+        CHECK(saved.secondaryWindowResetAt == 0);
+        CHECK(saved.secondaryWindowStart == 0);
+    }
     app.shutdown();
 }
 

@@ -373,3 +373,35 @@ TEST_CASE("Codex counters distinguish a reset to zero from an unreadable value",
     CHECK(totalUsageTokens(storage) == 65);
 #endif
 }
+
+TEST_CASE("A late Codex scan cannot rewind a newer checkpoint", "[codex][storage][import][late_scan]") {
+#if !defined(JISTATS_USE_SYSTEM_SQLITE) && !defined(JISTATS_HAS_SQLITE)
+    SKIP("SQLite unavailable");
+#else
+    TempTestDatabase appDb, sourceDb;
+    StorageService storage;
+    REQUIRE(storage.init(appDb.path()));
+    CodexLocalUsageImporter importer(storage);
+    writeCodexStateDb(sourceDb.path(), 1000);
+    const auto scan = [&](int seconds, int tokens) {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open(sourceDb.path().c_str(), &db) == SQLITE_OK);
+        const auto sql = "UPDATE threads SET updated_at_ms=1700003600000+" + std::to_string(seconds * 1000) +
+                         ",tokens_used=" + std::to_string(tokens);
+        execSql(db, sql.c_str());
+        sqlite3_close(db);
+        const auto result = importer.importFromSource(sourceDb.path(), 1700018000, 2);
+        REQUIRE(result.success);
+        return result;
+    };
+    CHECK(scan(1, 1000).baselinedThreads == 1);
+    CHECK(scan(3, 1200).deltaEventsInserted == 1);
+    const auto late = scan(2, GENERATE(0, 1100, 1400));
+    CHECK(late.resetThreads == 0);
+    CHECK(late.deltaEventsInserted == 0);
+    CHECK(scan(3, 1200).deltaEventsInserted == 0);
+    CHECK(scan(4, 0).resetThreads == 1);
+    CHECK(scan(5, 18).deltaEventsInserted == 1);
+    CHECK(totalUsageTokens(storage) == 218);
+#endif
+}

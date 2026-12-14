@@ -638,17 +638,52 @@ bool tryMapCodexSnapshotToQuotaResponse(
 
 } // namespace
 
-QuotaResponse CodexAccount::mapLimits(const JsonValue& result, std::time_t observed) {
+QuotaResponse CodexAccount::mapLimits(const Reply& reply, std::time_t observed) {
     QuotaResponse quota;
-    const auto* limits = accountWindows(result);
-    CodexRateLimitSnapshot snapshot;
-    if (limits && tryParseCodexRateLimitSnapshot(*limits, "codex_app_server", {}, observed, snapshot)) {
-        if (snapshot.primary.resetsAt <= observed)
-            snapshot.primary = {};
-        if (snapshot.secondary.resetsAt <= observed)
-            snapshot.secondary = {};
-        tryMapCodexSnapshotToQuotaResponse(snapshot, quota);
+    quota.providerSurface = "openai_subscription_codex_account";
+    quota.snapshotTime = observed;
+    if (const auto* failure = std::get_if<Failure>(&reply)) {
+        switch (*failure) {
+            case Failure::InvalidPath:
+                quota.error = "Set JISTATS_CODEX_EXE to the full path of codex.exe";
+                break;
+            case Failure::Launch:
+                quota.error = "Cannot start Codex. Check the selected executable";
+                break;
+            case Failure::Disconnected:
+                quota.error = "Codex closed the connection before replying";
+                break;
+            case Failure::TimedOut:
+                quota.error = "Codex timed out. Check your connection and retry";
+                break;
+            case Failure::Oversized:
+                quota.error = "Codex reply exceeded 256 KiB";
+                break;
+            case Failure::Protocol:
+                quota.error = "Invalid Codex reply. Check the CLI version";
+                break;
+            case Failure::Rejected:
+                quota.error = "Codex rejected the request. Check your ChatGPT sign-in";
+                break;
+            case Failure::Unsupported:
+                quota.error = "Codex command unsupported. Update the CLI";
+                break;
+        }
+        return quota;
     }
+
+    const auto* limits = accountWindows(std::get<JsonValue>(reply));
+    CodexRateLimitSnapshot snapshot;
+    if (!limits || !tryParseCodexRateLimitSnapshot(*limits, "codex_app_server", {}, observed, snapshot)) {
+        quota.error = "Codex reported no supported account limits";
+        return quota;
+    }
+    if (snapshot.primary.resetsAt <= observed)
+        snapshot.primary = {};
+    if (snapshot.secondary.resetsAt <= observed)
+        snapshot.secondary = {};
+    if (!tryMapCodexSnapshotToQuotaResponse(snapshot, quota))
+        quota.error = "Codex returned expired limits. Retry shortly";
     return quota;
 }
 
@@ -690,15 +725,7 @@ QuotaResponse OpenAIAdapter::fetchQuota() {
         if (!isEnabled())
             return q;
         const auto result = CodexAccount::readLimits(configured);
-        const auto observed = std::time(nullptr);
-        if (result)
-            q = CodexAccount::mapLimits(*result, observed);
-        if (!q.success) {
-            q.providerSurface = "openai_subscription_codex_account";
-            q.snapshotTime = observed;
-            q.error = "Check JISTATS_CODEX_EXE and sign in to Codex with ChatGPT";
-        }
-        return q;
+        return CodexAccount::mapLimits(result, std::time(nullptr));
     }
     std::lock_guard<std::mutex> lock(pImpl->rolloutQuotaMutex);
     const std::string rolloutDirectory = resolveCodexRolloutDirectoryImpl();

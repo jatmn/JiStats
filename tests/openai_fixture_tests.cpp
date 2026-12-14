@@ -847,6 +847,23 @@ TEST_CASE("Codex account limits select account windows and discard unrelated fie
                     .success);
 }
 
+TEST_CASE("Codex account errors distinguish failures without retaining server content", "[openai][codex][quota]") {
+    using CodexAccount::Failure;
+    const auto failure = GENERATE(Failure::InvalidPath, Failure::Launch, Failure::Disconnected, Failure::TimedOut,
+                                  Failure::Oversized, Failure::Protocol, Failure::Rejected, Failure::Unsupported);
+    const auto quota = CodexAccount::mapLimits(failure, 1800000000);
+    CHECK_FALSE(quota.success);
+    CHECK(quota.snapshotTime == 1800000000);
+    CHECK(quota.providerSurface == "openai_subscription_codex_account");
+    CHECK_FALSE(quota.error.empty());
+    CHECK(quota.rawResponse.empty());
+    CHECK((quota.error.find("sign-in") != std::string::npos) == (failure == Failure::Rejected));
+    const auto bad = CodexAccount::mapLimits(JsonValue(std::string("private")), 1800000000);
+    CHECK_FALSE(bad.success);
+    CHECK(bad.error.find("supported account limits") != std::string::npos);
+    CHECK(bad.rawResponse.empty());
+}
+
 TEST_CASE("Codex account mode never executes a relative command or silently changes quota sources",
           "[openai][codex][quota]") {
     ScopedEnvironmentVariable cli("JISTATS_CODEX_EXE", "codex.exe");
@@ -863,7 +880,16 @@ TEST_CASE("Codex account mode never executes a relative command or silently chan
     CHECK(quota.rawResponse.empty());
 }
 
-TEST_CASE("Codex watcher and reader share home fallback and session filenames", "[openai][codex][quota]") {
+TEST_CASE("Codex account reports a missing executable as a launch failure", "[openai][codex][quota]") {
+    TempFixtureDirectory directory;
+    ScopedEnvironmentVariable cli("JISTATS_CODEX_EXE", (directory.path() / "codex.exe").string());
+    const auto quota = OpenAIAdapter().fetchQuota();
+    CHECK_FALSE(quota.success);
+    CHECK_THAT(quota.error, Catch::Matchers::ContainsSubstring("Cannot start Codex"));
+    CHECK(quota.rawResponse.empty());
+}
+
+TEST_CASE("Codex reader resolves HOME and filters session filenames", "[openai][codex][quota]") {
     TempFixtureDirectory directory;
     ScopedEnvironmentVariable codexHome("CODEX_HOME", "");
     ScopedEnvironmentVariable userProfile("USERPROFILE", "");

@@ -649,6 +649,8 @@ std::string providerQuotaRemainingValue(const QuotaInfo& quota) {
 }
 
 std::string quotaSyncSourceLabel(const QuotaInfo& quota) {
+    if (quota.providerSurface == "openai_subscription_codex_account")
+        return "Codex account";
     if (quota.providerSurface == "openai_api_import" || quota.providerSurface == "minimax_subscription_coding_plan" ||
         quota.providerSurface == "minimax_subscription_token_plan" ||
         quota.providerSurface == "kimi_subscription_api" || isExternalSubscriptionQuota(quota)) {
@@ -725,24 +727,30 @@ std::vector<ProviderQuotaRowData> buildProviderQuotaRows(const DashboardViewMode
             : "Disabled";
         const auto& lastSync = dashboardQuotaTime(provider);
         const std::string baseLastSync = lastSync.empty() ? "Pending" : formatRuntimeTimeAgo(lastSync);
+        // Account failures are fixed messages. Keep the cause visible even
+        // when the previous balance is retained.
+        const bool accountFailure = provider.quotaSource == "openai_subscription_codex_account" &&
+                                    provider.state == ProviderState::Offline && !provider.detectionMessage.empty();
         const std::string providerLabel = providerQuotaDisplayLabel(provider, providerCounts);
 
         const auto& quotas = dashboardQuotas(provider);
         if (quotas.empty()) {
-            rows.push_back(ProviderQuotaRowData{{providerLabel, providerState,
-                                                 (provider.providerKey == "grok" || provider.providerKey == "cursor") &&
-                                                         !provider.detectionMessage.empty()
-                                                     ? provider.detectionMessage
-                                                     : "(no quota data)",
-                                                 "", "", "", "", "", baseLastSync},
-                                                provider.providerKey,
-                                                provider.accountId});
+            rows.push_back(
+                ProviderQuotaRowData{{providerLabel, providerState,
+                                      (provider.providerKey == "grok" || provider.providerKey == "cursor") &&
+                                              !provider.detectionMessage.empty()
+                                          ? provider.detectionMessage
+                                          : "(no quota data)",
+                                      "", "", "", "", "", accountFailure ? provider.detectionMessage : baseLastSync},
+                                     provider.providerKey,
+                                     provider.accountId});
             continue;
         }
 
         for (const auto& quota : quotas) {
             const auto age = quota.observationTime.empty() ? baseLastSync : formatRuntimeTimeAgo(quota.observationTime);
-            const std::string reading = age + " (" + quotaSyncSourceLabel(quota) + ")";
+            const std::string reading = (accountFailure ? provider.detectionMessage + " / " : "") + age + " (" +
+                                        quotaSyncSourceLabel(quota) + ")";
             rows.push_back(ProviderQuotaRowData{
                 {providerLabel, providerState, quotaSourceLabel(quota),
                  isOpenAISubscriptionQuota(provider, quota) || quota.providerSurface == "claude_subscription_statusline"

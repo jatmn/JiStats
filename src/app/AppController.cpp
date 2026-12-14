@@ -125,6 +125,8 @@ constexpr std::time_t rawUsageRetentionCutoff(std::time_t now) {
     return std::max<std::time_t>(0, now - kRetentionRawEventDays * 86400);
 }
 
+constexpr const char* kTrackedProviderKeys[] = {"openai", "minimax", "claude_code", "kimi", "grok", "cursor"};
+
 bool isProviderTrackingEnabled(
     const DashboardPreferences& preferences,
     const std::string& providerKey) {
@@ -2370,8 +2372,7 @@ buildDashboardViewModelFromPersistedQuotaSnapshots(std::time_t now, StorageServi
         "    FROM quota_snapshots q JOIN plans plan ON plan.id = q.plan_id "
         "    JOIN latest_provider_snapshots latest ON latest.provider_id = q.provider_id "
         "        AND latest.account_id = q.account_id "
-        "    WHERE plan.plan_key GLOB 'openai_subscription_codex_local:*' "
-        "       OR plan.plan_key GLOB 'openai_subscription_codex_account:*' "
+        "    WHERE plan.plan_key GLOB ?5 "
         "       OR plan.plan_key IN ('kimi_subscription_api:interval', 'kimi_subscription_api:weekly', "
         "                            'cursor_subscription_api:auto', 'cursor_subscription_api:api') "
         "    GROUP BY q.provider_id, q.account_id, q.plan_id "
@@ -2414,7 +2415,8 @@ buildDashboardViewModelFromPersistedQuotaSnapshots(std::time_t now, StorageServi
         "ORDER BY p.display_name ASC, qs.snapshot_time_utc DESC, COALESCE(pl.display_name, '') ASC, "
         "         CASE WHEN codex_sample THEN qs.snapshot_subsecond_ns END DESC, "
         "         CASE WHEN codex_sample THEN -qs.id ELSE qs.id END;",
-        {kClaudeSourceDaySnapshotBasis, formatTimeUtcIso(now), inactive, inactive + ":*"});
+        {kClaudeSourceDaySnapshotBasis, formatTimeUtcIso(now), inactive, inactive + ":*",
+         directCodex ? "openai_subscription_codex_account:*" : "openai_subscription_codex_local:*"});
     if (!result.success() || result.rowCount() == 0) {
         return std::nullopt;
     }
@@ -3733,7 +3735,7 @@ DashboardViewModel buildDashboardViewModelFromResolvedProviderData(
             }
 
             status.state = determineProviderState(quota, now);
-            if (quota.unavailable) {
+            if (quota.unavailable || (!quota.success && quota.providerSurface == "openai_subscription_codex_account")) {
                 status.detectionMessage = quota.error;
             }
             if (quota.success && quota.snapshotTime > 0) {
@@ -3850,8 +3852,8 @@ public:
     struct QuotaRefresh {
         std::uint64_t generation;
         std::set<std::string> fetchedProviderKeys;
-        // Subset of fetchedProviderKeys whose result came from a direct provider API.
-        std::set<std::string> providerApiKeys;
+        // Remember the original cache key so revocation never needs to read provider configuration again.
+        std::map<std::string, std::string> directThrottleKeys;
         bool deferNewSubscriptions = false;
     };
 
@@ -3946,6 +3948,9 @@ public:
     std::optional<RefreshWatcherFileSample> lastObservedCodexRolloutSample;
     std::condition_variable interactionWorkCv;
     std::optional<DashboardPreferences> pendingInteractionPreferences;
+    // Keep revocations visible even if a newer Settings edit replaces a queued opt-out.
+    std::uint64_t preferenceRevision = 0;
+    std::map<std::string, std::uint64_t> lastProviderOptOut;
     std::optional<DashboardPreferences> activeInteractionPreferences;
     std::optional<DashboardPreferences>
         failedInteractionPreferences; // Effective runtime preferences while a save failed.
@@ -4092,6 +4097,11 @@ public:
     void requestPreferencesChange(const DashboardPreferences& preferences) {
         {
             std::lock_guard<std::mutex> lock(interactionWorkMutex);
+            ++preferenceRevision;
+            for (const auto* key : kTrackedProviderKeys) {
+                if (!isProviderTrackingEnabled(preferences, key))
+                    lastProviderOptOut[key] = preferenceRevision;
+            }
             pendingInteractionPreferences = preferences;
         }
         interactionWorkCv.notify_one();
@@ -4270,9 +4280,9 @@ public:
             return provider->fetchQuota();
         }
 
-        const std::string throttleKey = provider->directQuotaApiThrottleKey().empty()
-            ? provider->getProviderKey()
-            : provider->directQuotaApiThrottleKey();
+        auto throttleKey = provider->directQuotaApiThrottleKey();
+        if (throttleKey.empty())
+            throttleKey = provider->getProviderKey();
         DirectApiQuotaPollState& pollState = directApiQuotaPollStates[throttleKey];
         const std::time_t intervalSeconds = currentDirectApiQuotaPollIntervalSeconds(pollState, now);
         // Cross a known reset once, even during stable polling. A provider repeating
@@ -4284,7 +4294,7 @@ public:
             // The post-catch-up rebuild may reuse a result fetched in this cycle.
             if (pollState.fetchedInRefresh == refresh.generation) {
                 refresh.fetchedProviderKeys.insert(provider->getProviderKey());
-                refresh.providerApiKeys.insert(provider->getProviderKey());
+                refresh.directThrottleKeys[provider->getProviderKey()] = throttleKey;
             }
             return pollState.response;
         }
@@ -4300,7 +4310,7 @@ public:
         pollState.response = response;
         pollState.fetchedInRefresh = refresh.generation;
         refresh.fetchedProviderKeys.insert(provider->getProviderKey());
-        refresh.providerApiKeys.insert(provider->getProviderKey());
+        refresh.directThrottleKeys[provider->getProviderKey()] = throttleKey;
 
         if (response.success) {
             if (!unchanged || pollState.stableSince <= 0) {
@@ -4313,10 +4323,12 @@ public:
         return pollState.response;
     }
 
-    bool hasProviderOptOutInProgress(const std::string& providerKey) {
+    bool hasProviderOptOutInProgress(const std::string& providerKey, std::optional<std::uint64_t> since = {}) {
         // A Settings request can be waiting for the refresh lock with the old opt-in still on disk.
         std::lock_guard<std::mutex> lock(interactionWorkMutex);
-        return (activeInteractionPreferences &&
+        const auto revoked = lastProviderOptOut.find(providerKey);
+        return (since && revoked != lastProviderOptOut.end() && revoked->second > *since) ||
+               (activeInteractionPreferences &&
                 !isProviderTrackingEnabled(*activeInteractionPreferences, providerKey)) ||
                (pendingInteractionPreferences &&
                 !isProviderTrackingEnabled(*pendingInteractionPreferences, providerKey)) ||
@@ -4325,12 +4337,17 @@ public:
 
     std::vector<QuotaResponse> fetchQuotaResponses(std::vector<std::shared_ptr<IProviderAdapter>>& providers,
                                                    std::time_t now, QuotaRefresh& refresh) {
+        std::uint64_t startedAt;
+        {
+            std::lock_guard<std::mutex> lock(interactionWorkMutex);
+            startedAt = preferenceRevision;
+        }
         std::vector<QuotaResponse> responses;
         responses.reserve(providers.size());
         for (auto nextProvider = providers.begin(); nextProvider != providers.end();) {
             const auto& provider = *nextProvider;
             const auto key = provider->getProviderKey();
-            if (exitRequested.load() || hasProviderOptOutInProgress(key)) {
+            if (exitRequested.load() || hasProviderOptOutInProgress(key, startedAt)) {
                 nextProvider = providers.erase(nextProvider);
                 continue;
             }
@@ -4344,6 +4361,22 @@ public:
                 responses.push_back(fetchQuotaWithDirectApiBudget(provider, now, refresh));
             }
             ++nextProvider;
+        }
+        // Any provider can block. Recheck the whole batch, including providers
+        // that finished earlier, before it reaches storage or the dashboard.
+        for (size_t index = responses.size(); index-- > 0;) {
+            const auto& provider = providers[index];
+            const auto key = provider->getProviderKey();
+            if (!exitRequested.load() && !hasProviderOptOutInProgress(key, startedAt))
+                continue;
+            const auto cached = refresh.directThrottleKeys.find(key);
+            if (cached != refresh.directThrottleKeys.end()) {
+                directApiQuotaPollStates.erase(cached->second);
+                refresh.directThrottleKeys.erase(cached);
+            }
+            refresh.fetchedProviderKeys.erase(key);
+            providers.erase(providers.begin() + index);
+            responses.erase(responses.begin() + index);
         }
         return responses;
     }
@@ -4400,6 +4433,8 @@ public:
             }
 
             const std::string providerKey = provider->getProviderKey();
+            if (exitRequested.load() || hasProviderOptOutInProgress(providerKey))
+                continue;
             const auto providerId = findProviderIdByKey(storageService, providerKey);
             const auto accountId =
                 ensureRuntimeTrackingAccountId(storageService, providerKey, provider->getDisplayName());
@@ -6483,8 +6518,7 @@ public:
             !connectivityUpdates.anyOfflineProvider &&
             std::any_of(viewModel.providers.begin(), viewModel.providers.end(), [&refresh](const auto& provider) {
                 return (provider.state == ProviderState::Live || provider.state == ProviderState::Stale) &&
-                    refresh.providerApiKeys.count(provider.providerKey) != 0 &&
-                    !provider.quotas.empty();
+                       refresh.directThrottleKeys.count(provider.providerKey) != 0 && !provider.quotas.empty();
             });
 
         PersistedRuntimeState runtimeState;
@@ -7129,7 +7163,7 @@ public:
 
     DashboardViewModel buildDashboardViewModel(std::time_t now, QuotaRefresh& refresh) {
         refresh.fetchedProviderKeys.clear();
-        refresh.providerApiKeys.clear();
+        refresh.directThrottleKeys.clear();
 #ifdef JISTATS_ENABLE_TEST_HOOKS
         if (testProviderManager) {
             auto providers = testProviderManager->getEnabledProviders();
@@ -7286,7 +7320,7 @@ public:
             // A queued off/on edit can suppress a provider between refreshes even if the final value matches storage.
             bool providerTrackingChanged =
                 requestedSettings->providerChangeRequest > completedProviderPreferencesRequest;
-            for (const auto* key : {"openai", "minimax", "claude_code", "kimi", "grok", "cursor"}) {
+            for (const auto* key : kTrackedProviderKeys) {
                 providerTrackingChanged |=
                     isProviderTrackingEnabled(preferences, key) != isProviderTrackingEnabled(*requestedSettings, key);
             }

@@ -177,6 +177,18 @@ CodexLocalUsageImportResult CodexLocalUsageImporter::importFromSource(const std:
             ++result.skippedRows;
             continue;
         }
+        auto existing =
+            sourceBaselineEstablished ? storage_.getCodexThreadImportState(sourceId, row.threadId) : std::nullopt;
+        if (!storage_.getLastError().empty()) {
+            result.error = storage_.getLastError();
+            return result;
+        }
+        // A different instance may commit a newer source snapshot while this
+        // scan waits for the write transaction. Never replay that older counter.
+        if (existing && row.updatedAtMs < existing->lastSeenUpdatedAtMs) {
+            ++result.skippedRows;
+            continue;
+        }
         auto binding = bindings.find(*providerKey);
         if (binding == bindings.end()) {
             const auto providerId = findProviderId(storage_, *providerKey);
@@ -191,12 +203,6 @@ CodexLocalUsageImportResult CodexLocalUsageImporter::importFromSource(const std:
         }
         const auto [providerId, accountId] = binding->second;
 
-        auto existing =
-            sourceBaselineEstablished ? storage_.getCodexThreadImportState(sourceId, row.threadId) : std::nullopt;
-        if (!storage_.getLastError().empty()) {
-            result.error = storage_.getLastError();
-            return result;
-        }
         PersistedCodexThreadImportState state;
         if (existing.has_value()) {
             // Source last_read_utc records the scan. An unchanged thread needs no new checkpoint.

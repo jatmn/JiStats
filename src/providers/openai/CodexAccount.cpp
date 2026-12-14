@@ -34,39 +34,48 @@ bool sendMessage(HANDLE input, std::string_view message) {
            written == message.size();
 }
 
-std::optional<JsonValue> receiveResult(HANDLE output, int id, Clock::time_point deadline) {
+Reply receiveResult(HANDLE output, int id, Clock::time_point deadline) {
     std::string pending;
     size_t budget = 256 * 1024;
     while (budget && Clock::now() < deadline) {
         DWORD available = 0;
         if (!PeekNamedPipe(output, nullptr, 0, nullptr, &available, nullptr))
-            break;
+            return Failure::Disconnected;
         if (available == 0) {
             Sleep(15);
             continue;
         }
         char bytes[4096];
         DWORD count = 0;
-        if (!ReadFile(output, bytes, sizeof(bytes), &count, nullptr) || !count || count > budget)
-            break;
+        if (!ReadFile(output, bytes, sizeof(bytes), &count, nullptr) || !count)
+            return Failure::Disconnected;
+        if (count > budget)
+            return Failure::Oversized;
         budget -= count;
         pending.append(bytes, count);
         size_t start = 0;
         for (size_t end; (end = pending.find('\n', start)) != std::string::npos; start = end + 1) {
             JsonValue message;
             if (!JsonParser::parse(pending.substr(start, end - start), message) || !message.isObject())
-                return std::nullopt;
+                return Failure::Protocol;
             const auto* requestId = message.getMember("id");
             if (!requestId || !requestId->isNumber() || requestId->getNumber() != id || message.getMember("method"))
                 continue;
             const auto* result = message.getMember("result");
-            if (message.getMember("error") || !result || !result->isObject())
-                return std::nullopt;
+            if (const auto* error = message.getMember("error")) {
+                // Only the numeric method-not-found code is meaningful here.
+                // Never surface the app server's message or data fields.
+                const auto* code = error->getMember("code");
+                return code && code->isNumber() && code->getNumber() == -32601 ? Failure::Unsupported
+                                                                               : Failure::Rejected;
+            }
+            if (!result || !result->isObject())
+                return Failure::Protocol;
             return *result;
         }
         pending.erase(0, start);
     }
-    return std::nullopt;
+    return budget ? Failure::TimedOut : Failure::Oversized;
 }
 } // namespace
 
@@ -83,41 +92,41 @@ std::wstring configuredExecutable() {
     return path;
 }
 
-std::optional<JsonValue> readLimits(const std::wstring& executable) {
+Reply readLimits(const std::wstring& executable) {
     const std::filesystem::path path(executable);
     if (!path.is_absolute() || executable.size() < 3 || executable[1] != L':' ||
         _wcsicmp(path.filename().c_str(), L"codex.exe") != 0 || executable.find(L'"') != std::wstring::npos)
-        return std::nullopt;
+        return Failure::InvalidPath;
 
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     Pipe input, output;
     HANDLE sink =
         CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr);
     if (sink == INVALID_HANDLE_VALUE)
-        return std::nullopt;
+        return Failure::Launch;
     Handle errors(sink, CloseHandle);
     if (!input.open(security) || !output.open(security))
-        return std::nullopt;
+        return Failure::Launch;
 
     // Keep unrelated app handles out of the child and terminate its entire job on every exit path.
     Handle job(CreateJobObjectW(nullptr, nullptr), CloseHandle);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!job || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
-        return std::nullopt;
+        return Failure::Launch;
 
     SIZE_T size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
     std::vector<unsigned char> storage(size);
     auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
     if (!size || !InitializeProcThreadAttributeList(list, 1, 0, &size))
-        return std::nullopt;
+        return Failure::Launch;
     std::unique_ptr<std::remove_pointer_t<LPPROC_THREAD_ATTRIBUTE_LIST>, decltype(&DeleteProcThreadAttributeList)>
         attributes(list, DeleteProcThreadAttributeList);
     HANDLE handles[]{input.reader.get(), output.writer.get(), errors.get()};
     if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof(handles), nullptr,
                                    nullptr))
-        return std::nullopt;
+        return Failure::Launch;
 
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
@@ -131,25 +140,29 @@ std::optional<JsonValue> readLimits(const std::wstring& executable) {
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
                         CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, nullptr,
                         path.parent_path().c_str(), &startup.StartupInfo, &child))
-        return std::nullopt;
+        return Failure::Launch;
     Handle process(child.hProcess, CloseHandle), thread(child.hThread, CloseHandle);
     if (!AssignProcessToJobObject(job.get(), process.get())) {
         TerminateProcess(process.get(), 1);
-        return std::nullopt;
+        return Failure::Launch;
     }
     input.reader.reset();
     output.writer.reset();
     const auto deadline = Clock::now() + std::chrono::seconds(8);
-    if (ResumeThread(thread.get()) == static_cast<DWORD>(-1) ||
-        !sendMessage(input.writer.get(),
+    if (ResumeThread(thread.get()) == static_cast<DWORD>(-1))
+        return Failure::Launch;
+    if (!sendMessage(input.writer.get(),
                      R"({"method":"initialize","id":1,"params":{"clientInfo":{"name":"jistats","version":"1.0"}}})"
-                     "\n") ||
-        !receiveResult(output.reader.get(), 1, deadline) ||
-        !sendMessage(input.writer.get(), R"({"method":"initialized","params":{}})"
+                     "\n"))
+        return Failure::Disconnected;
+    const auto initialized = receiveResult(output.reader.get(), 1, deadline);
+    if (const auto* failure = std::get_if<Failure>(&initialized))
+        return *failure;
+    if (!sendMessage(input.writer.get(), R"({"method":"initialized","params":{}})"
                                          "\n"
                                          R"({"method":"account/rateLimits/read","id":2})"
                                          "\n"))
-        return std::nullopt;
+        return Failure::Disconnected;
     auto result = receiveResult(output.reader.get(), 2, deadline);
     input.writer.reset();
     WaitForSingleObject(process.get(), 250);
