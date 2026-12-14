@@ -52,7 +52,12 @@ std::optional<bool> runTestOperation(
 class TrayController::Impl {
 public:
     bool initialized = false;
+    std::mutex iconMutex;
     bool iconVisible = false;
+    bool restorePending = false;
+    bool restoreDeferred = false; // Tray thread only.
+    const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    static constexpr UINT_PTR restoreTimer = 1;
     TrayStatus currentStatus = TrayStatus::Normal;
     std::string tooltip = "JiStats";
     std::string lastError;
@@ -197,6 +202,26 @@ public:
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         Impl* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
+        if (self &&
+            ((self->taskbarCreated && uMsg == self->taskbarCreated) || (uMsg == WM_TIMER && wParam == restoreTimer))) {
+            // Explorer can broadcast while another thread is inside Shell_NotifyIcon.
+            // Never wait for that call from the shell's synchronous broadcast.
+            KillTimer(hwnd, restoreTimer);
+            std::unique_lock<std::mutex> lock(self->iconMutex, std::try_to_lock);
+            if (!lock) {
+                self->restoreDeferred = true;
+                SetTimer(hwnd, restoreTimer, 250, nullptr);
+            } else if (self->restorePending ||
+                       (self->iconVisible && (uMsg == self->taskbarCreated || self->restoreDeferred))) {
+                self->restoreDeferred = false;
+                self->iconVisible = false;
+                self->restorePending = !self->addTrayIcon(true);
+                if (self->restorePending)
+                    SetTimer(hwnd, restoreTimer, 5000, nullptr);
+            }
+            return 0;
+        }
+
         if (uMsg == WM_TRAY_DISPATCH && self) {
             if (self->handleTrayDispatchMessage(static_cast<UINT_PTR>(wParam))) {
                 return 0;
@@ -257,8 +282,13 @@ public:
             JISTATS_LOG_ERROR(LogCategory::General, "TrayController: " + lastError);
             return;
         }
-        AppendMenuW(hMenu, MF_STRING, ID_TRAY_SHOW_DASHBOARD, L"Open Main Window");
-        if (currentStatus == TrayStatus::Offline) {
+        AppendMenuW(hMenu, MF_STRING, ID_TRAY_SHOW_DASHBOARD, L"Open dashboard");
+        bool offline = false;
+        {
+            std::lock_guard<std::mutex> lock(iconMutex);
+            offline = currentStatus == TrayStatus::Offline;
+        }
+        if (offline) {
             if (onRetryNow) {
                 AppendMenuW(hMenu, MF_STRING, ID_TRAY_RETRY_NOW, L"Retry Now");
             }
@@ -266,7 +296,7 @@ public:
                 AppendMenuW(hMenu, MF_STRING, ID_TRAY_DISMISS_OFFLINE_NOTICE, L"Dismiss Offline Notice");
             }
         }
-        AppendMenuW(hMenu, MF_STRING, ID_TRAY_PREFERENCES, L"Preferences...");
+        AppendMenuW(hMenu, MF_STRING, ID_TRAY_PREFERENCES, L"Settings...");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT, L"Exit");
 
@@ -423,7 +453,7 @@ public:
         return true;
     }
 
-    bool addTrayIcon() {
+    bool addTrayIcon(bool restoring = false) {
 #ifdef JISTATS_ENABLE_TEST_HOOKS
         std::string seamError;
         const std::optional<bool> seamResult = runTestOperation(
@@ -455,7 +485,8 @@ public:
         std::wstring wtooltip = toWideString(tooltip);
         wcsncpy_s(nid.szTip, wtooltip.c_str(), _TRUNCATE);
 
-        if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
+        // A taskbar change can leave the existing ID registered.
+        if (!Shell_NotifyIconW(NIM_ADD, &nid) && !(restoring && Shell_NotifyIconW(NIM_MODIFY, &nid))) {
             lastError = "Failed to add tray icon, error: " + std::to_string(GetLastError());
             JISTATS_LOG_ERROR(LogCategory::General, "TrayController: " + lastError);
             return false;
@@ -466,6 +497,8 @@ public:
     }
 
     void removeTrayIcon() {
+        std::lock_guard<std::mutex> lock(iconMutex);
+        restorePending = false;
         if (!iconVisible) {
             return;
         }
@@ -644,7 +677,12 @@ bool TrayController::init() {
     }
 
     // Add the tray icon
-    if (!pImpl->addTrayIcon()) {
+    bool added = false;
+    {
+        std::lock_guard<std::mutex> lock(pImpl->iconMutex);
+        added = pImpl->addTrayIcon();
+    }
+    if (!added) {
         pImpl->cleanup();
         return false;
     }
@@ -668,8 +706,9 @@ void TrayController::showIcon() {
         return;
     }
 
-    if (!pImpl->iconVisible) {
-        pImpl->addTrayIcon();
+    std::lock_guard<std::mutex> lock(pImpl->iconMutex);
+    if (!pImpl->iconVisible && pImpl->addTrayIcon()) {
+        pImpl->restorePending = false;
     }
 }
 
@@ -682,6 +721,7 @@ void TrayController::hideIcon() {
 }
 
 void TrayController::setStatus(TrayStatus status) {
+    std::lock_guard<std::mutex> lock(pImpl->iconMutex);
     if (pImpl->currentStatus == status) {
         return;
     }
@@ -690,6 +730,7 @@ void TrayController::setStatus(TrayStatus status) {
 }
 
 void TrayController::setTooltip(const std::string& text) {
+    std::lock_guard<std::mutex> lock(pImpl->iconMutex);
     if (pImpl->tooltip == text) {
         return;
     }
@@ -698,6 +739,7 @@ void TrayController::setTooltip(const std::string& text) {
 }
 
 void TrayController::setState(TrayStatus status, const std::string& text) {
+    std::lock_guard<std::mutex> lock(pImpl->iconMutex);
     const bool statusChanged = pImpl->currentStatus != status;
     const bool tooltipChanged = pImpl->tooltip != text;
     if (!statusChanged && !tooltipChanged) {
@@ -765,10 +807,13 @@ void TrayController::setOnExitCallback(TrayMenuCallback callback) {
 }
 
 bool TrayController::isAvailable() const {
-    return pImpl->initialized && pImpl->iconVisible;
+    std::lock_guard<std::mutex> lock(pImpl->iconMutex);
+    // Tray-only refresh must keep running between registration attempts.
+    return pImpl->initialized && (pImpl->iconVisible || pImpl->restorePending);
 }
 
 std::string TrayController::getLastError() const {
+    std::lock_guard<std::mutex> lock(pImpl->iconMutex);
     return pImpl->lastError;
 }
 
@@ -789,6 +834,7 @@ bool TrayController::dispatchTestEvent(TestEvent event) {
 }
 
 TrayController::TestState TrayController::getTestState() const {
+    std::lock_guard<std::mutex> lock(pImpl->iconMutex);
     TestState state;
     state.initialized = pImpl->initialized;
     state.iconVisible = pImpl->iconVisible;

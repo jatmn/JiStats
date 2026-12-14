@@ -2,6 +2,7 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <windows.h>
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -335,4 +336,41 @@ TEST_CASE("TrayController shutdown removes the icon before stopping the message 
         CHECK(std::find(operations.begin(), operations.end(),
                         TrayController::TestOperation::StopMessagePump) != operations.end());
     }
+}
+
+TEST_CASE("TrayController restores only a visible icon after taskbar recreation", "[tray][recovery]") {
+    using Op = TrayController::TestOperation;
+    std::vector<std::pair<TrayStatus, std::string>> added;
+    ScopedTrayTestHandler handler(
+        [&](Op op, TrayStatus status, const std::string& tip, std::string&) -> std::optional<bool> {
+            if (op == Op::CreateMessageWindow)
+                return std::nullopt;
+            if (op == Op::AddTrayIcon) {
+                added.emplace_back(status, tip);
+                return added.size() != 2;
+            }
+            return true;
+        });
+    TrayController tray;
+    REQUIRE(tray.init());
+    const auto window = FindWindowW(L"JiStatsTrayMessageClass", L"JiStatsTray");
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    REQUIRE(process == GetCurrentProcessId());
+    const UINT created = RegisterWindowMessageW(L"TaskbarCreated");
+    REQUIRE(created != 0);
+    tray.setState(TrayStatus::Offline, "Last known quota");
+    SendMessageW(window, created, 0, 0);
+    REQUIRE(added.size() == 2);
+    CHECK(added.back().first == TrayStatus::Offline);
+    CHECK(added.back().second == "Last known quota");
+    CHECK(tray.isAvailable());
+    tray.setState(TrayStatus::Syncing, "Fresh quota");
+    SendMessageW(window, created, 0, 0);
+    REQUIRE(added.size() == 3);
+    CHECK(added.back().second == "Fresh quota");
+    tray.hideIcon();
+    SendMessageW(window, created, 0, 0);
+    CHECK(added.size() == 3);
+    CHECK_FALSE(tray.isAvailable());
 }

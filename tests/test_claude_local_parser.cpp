@@ -303,7 +303,7 @@ TEST_CASE("Claude adapter validateCredentials fails for missing file", "[claude]
     REQUIRE(!adapter.validateCredentials());
 }
 
-TEST_CASE("Claude adapter getCapabilities notes quota limitation", "[claude][adapter]") {
+TEST_CASE("Claude adapter advertises optional status line quota", "[claude][adapter]") {
     ClaudeCodeAdapter adapter;
     auto caps = adapter.getCapabilities();
     REQUIRE(!caps.empty());
@@ -312,7 +312,8 @@ TEST_CASE("Claude adapter getCapabilities notes quota limitation", "[claude][ada
     for (const auto& cap : caps) {
         if (cap.name == "quota") {
             foundQuota = true;
-            REQUIRE(!cap.supported);
+            REQUIRE(cap.supported);
+            CHECK(cap.notes.find("status line") != std::string::npos);
         }
     }
     REQUIRE(foundQuota);

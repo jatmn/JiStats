@@ -38,6 +38,8 @@ std::string displaySourceLabel(const std::string& providerSurface) {
     if (providerSurface == "openai_api_import") {
         return "OpenAI API Platform Import";
     }
+    if (providerSurface == "claude_subscription_statusline")
+        return "Claude Code status line";
     if (providerSurface == "claude_code_local_stats") {
         return "Claude Local";
     }

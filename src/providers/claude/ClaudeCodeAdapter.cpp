@@ -1,6 +1,11 @@
 #include "providers/claude/ClaudeCodeAdapter.hpp"
 #include "core/RuntimeStatus.hpp"
 #include "providers/claude/ClaudeCodeLocalParser.hpp"
+#include "core/JsonParser.hpp"
+#include <windows.h>
+#include <cmath>
+#include <fstream>
+#include <string_view>
 #include <algorithm>
 #include <filesystem>
 #include <limits>
@@ -113,7 +118,130 @@ std::time_t cacheSnapshotTime(const ClaudeCodeLocalParseResult& result) {
     return date == canonicalDate ? snapshotTime : 0;
 }
 
+struct Limit {
+    int used;
+    std::time_t reset;
+};
+
+std::optional<Limit> readLimit(const JsonValue& limits, const char* key, std::time_t now) {
+    const auto* window = limits.getMember(key);
+    if (!window)
+        return std::nullopt;
+    const auto* used = window->getMember("used_percentage");
+    const auto* reset = window->getMember("resets_at");
+    if (!used || !used->isNumber() || !reset || !reset->isNumber())
+        return std::nullopt;
+    const double value = used->getNumber();
+    const double end = reset->getNumber();
+    if (!std::isfinite(value) || value < 0 || value > 100 || !std::isfinite(end) || end <= now ||
+        end > 253402300799LL || std::trunc(end) != end)
+        return std::nullopt;
+    return Limit{static_cast<int>(std::lround(value)), static_cast<std::time_t>(end)};
+}
+
+std::optional<std::string> readLimitsFile(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        return std::nullopt;
+    std::string contents(1024, '\0');
+    file.read(contents.data(), contents.size());
+    if (!file.eof() || file.bad())
+        return std::nullopt;
+    contents.resize(file.gcount());
+    return contents;
+}
+
+std::optional<QuotaResponse> readSubscription(const std::filesystem::path& path) {
+    const auto contents = readLimitsFile(path);
+    JsonValue limits;
+    if (!contents || !JsonParser::parse(*contents, limits))
+        return std::nullopt;
+    const auto now = std::time(nullptr);
+    const auto* observed = limits.getMember("observed_at");
+    if (!observed || !observed->isNumber() || !(observed->getNumber() > 0 && observed->getNumber() <= now) ||
+        std::trunc(observed->getNumber()) != observed->getNumber())
+        return std::nullopt;
+    const auto session = readLimit(limits, "five_hour", now);
+    const auto week = readLimit(limits, "seven_day", now);
+    if (!session && !week)
+        return std::nullopt;
+    const auto& primary = session ? *session : *week;
+    QuotaResponse result;
+    result.success = true;
+    result.providerSurface = ClaudeCodeAdapter::subscriptionSurface;
+    result.snapshotTime = static_cast<std::time_t>(observed->getNumber());
+    result.windowType = session ? "interval" : "weekly";
+    result.windowEnd = primary.reset;
+    result.windowStart = primary.reset - (session ? 5 * 3600 : 7 * 86400);
+    result.used = primary.used;
+    result.limit = 100;
+    result.remaining = 100 - primary.used;
+    if (session && week) {
+        result.secondaryWindowType = "weekly";
+        result.secondaryWindowEnd = week->reset;
+        result.secondaryWindowStart = week->reset - 7 * 86400;
+        result.secondaryUsed = week->used;
+        result.secondaryLimit = 100;
+        result.secondaryRemaining = 100 - week->used;
+    }
+    return result;
+}
+
 } // namespace
+
+std::string ClaudeCodeAdapter::captureStatusLine(const std::string& input) {
+    JsonValue root;
+    if (input.size() > 65536 || !JsonParser::parse(input, root) || !root.isObject())
+        return {};
+    const auto* limits = root.getMember("rate_limits");
+    const auto now = std::time(nullptr);
+    // Never serialize the input. It can contain paths, session IDs and other unrelated metadata.
+    std::string data;
+    std::string label;
+    if (limits) {
+        for (const auto* key : {"five_hour", "seven_day"}) {
+            if (const auto limit = readLimit(*limits, key, now)) {
+                data += ",\"" + std::string(key) + "\":{\"used_percentage\":" + std::to_string(limit->used) +
+                        ",\"resets_at\":" + std::to_string(limit->reset) + "}";
+                if (!label.empty())
+                    label += " | ";
+                label += std::string(key == std::string_view("five_hour") ? "5h " : "7d ") +
+                         std::to_string(100 - limit->used) + "% left";
+            }
+        }
+    }
+    data += "}";
+    const auto stats = ClaudeCodeLocalParser::resolveDefaultStatsCachePath();
+    if (stats.empty())
+        return {};
+    const auto path = std::filesystem::path(stats).parent_path() / limitsFileName;
+    if (label.empty())
+        label = "Claude quota unavailable";
+    // Repainting a status line is not evidence of a new quota observation.
+    const auto previous = readLimitsFile(path);
+    JsonValue saved;
+    if (previous && JsonParser::parse(*previous, saved)) {
+        const auto* time = saved.getMember("observed_at");
+        if (time && time->isNumber() && time->getNumber() > 0 && time->getNumber() <= now &&
+            *previous == "{\"observed_at\":" + std::to_string(static_cast<std::time_t>(time->getNumber())) + data)
+            return label;
+    }
+    data = "{\"observed_at\":" + std::to_string(now) + data;
+    auto temp = path;
+    temp += "." + std::to_string(GetCurrentProcessId()) + ".tmp";
+    const HANDLE file =
+        CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return {};
+    DWORD written = 0;
+    const bool ok =
+        WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) && written == data.size();
+    if (!CloseHandle(file) || !ok || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(temp.c_str());
+        return {};
+    }
+    return label;
+}
 
 QuotaResponse ClaudeCodeAdapter::fetchQuota() {
     QuotaResponse response;
@@ -126,6 +254,10 @@ QuotaResponse ClaudeCodeAdapter::fetchQuota() {
         pImpl->lastError = "Could not resolve Claude stats-cache path";
         response.error = pImpl->lastError;
         return response;
+    }
+
+    if (const auto quota = readSubscription(std::filesystem::path(statsCachePath).parent_path() / limitsFileName)) {
+        return *quota;
     }
 
     auto result = ClaudeCodeLocalParser::parseStatsCache(statsCachePath);
@@ -169,16 +301,16 @@ bool ClaudeCodeAdapter::validateCredentials() {
     }
 
     std::error_code ec;
-    return std::filesystem::exists(statsCachePath, ec) &&
-           std::filesystem::is_regular_file(statsCachePath, ec);
+    return std::filesystem::is_regular_file(statsCachePath, ec) ||
+           readSubscription(std::filesystem::path(statsCachePath).parent_path() / limitsFileName).has_value();
 }
 
 std::vector<Capability> ClaudeCodeAdapter::getCapabilities() {
     return {
         {"usage", "Local usage summary from Claude Code runtime artifacts", true,
          "Derived from ~/.claude/stats-cache.json aggregates"},
-        {"quota", "Quota mirroring capability", false,
-         "Local artifacts do not contain authoritative provider quota limits"},
+        {"quota", "Claude Code subscription limits", true,
+         "Requires the optional Claude Code status line. Activity counts cannot establish quota."},
         {"local_aggregate", "Local aggregate activity", true,
          "Daily message/session counts and per-model token totals"},
     };

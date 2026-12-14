@@ -98,6 +98,7 @@ public:
         std::function<DashboardNoticeActionResult()> callback);
     void setOfflineDismissActionCallback(
         std::function<DashboardNoticeActionResult()> callback);
+    void requestSettings();
     void requestOfflineRetry();
     void requestOfflineDismiss();
 
@@ -340,6 +341,8 @@ struct QuotaInfo {
     bool isBackfilled = false;
     // Set when there are gaps in the data that could not be filled
     bool hasUnknownGaps = false;
+    std::time_t windowStart = 0;
+    std::time_t secondaryWindowStart = 0;
 };
 
 } // namespace JiStats

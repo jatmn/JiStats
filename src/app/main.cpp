@@ -1,5 +1,6 @@
 #include "app/AppController.hpp"
 #include "core/Logger.hpp"
+#include "providers/claude/ClaudeCodeAdapter.hpp"
 #include "providers/minimax/MiniMaxLiveCapture.hpp"
 
 #include <algorithm>
@@ -100,6 +101,32 @@ bool isBackgroundArgument(const std::string& arg) {
 bool isBackgroundArgument(const std::wstring& arg) {
     return _wcsicmp(arg.c_str(), L"--background") == 0 ||
            _wcsicmp(arg.c_str(), L"-background") == 0;
+}
+
+int runClaudeStatusLine() {
+    std::string input;
+    char chunk[4096];
+    const HANDLE pipe = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD count = 0;
+    for (;;) {
+        if (!ReadFile(pipe, chunk, sizeof(chunk), &count, nullptr)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE)
+                break;
+            return 1;
+        }
+        if (!count)
+            break;
+        if (input.size() + count > 65536)
+            return 1;
+        input.append(chunk, count);
+    }
+    auto result = JiStats::ClaudeCodeAdapter::captureStatusLine(input);
+    if (result.empty())
+        return 1;
+    result += "\n";
+    return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), result.data(), static_cast<DWORD>(result.size()), &count, nullptr)
+               ? 0
+               : 1;
 }
 
 void attachParentConsoleForCli() {
@@ -307,6 +334,10 @@ int main(int argc, char* argv[]) {
             args.emplace_back(argv[index] ? argv[index] : "");
         }
 
+#ifdef _WIN32
+        if (args.size() == 2 && args[1] == "--claude-statusline")
+            return runClaudeStatusLine();
+#endif
         CommandLineOptions options;
         std::string error;
         if (!parseCommandLineOptions(args, options, error)) {
@@ -337,6 +368,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         LocalFree(argv);
 
+        if (args.size() == 2 && args[1] == "--claude-statusline")
+            return runClaudeStatusLine();
         CommandLineOptions options;
         std::string error;
         if (!parseCommandLineOptions(args, options, error)) {

@@ -4,7 +4,26 @@ Both integrations are opt-in. Use [the local redaction contract](local-redaction
 
 ## Claude Code
 
-[ClaudeCodeLocalParser](../../src/providers/claude/ClaudeCodeLocalParser.cpp) reads aggregate activity and token data from `~/.claude/stats-cache.json` and bounded metadata from `~/.claude/settings.json`. [ClaudeCodeAdapter](../../src/providers/claude/ClaudeCodeAdapter.cpp) uses these inputs for local activity and usage. Set `CLAUDE_CONFIG_DIR` before starting JiStats to use a different Claude configuration directory. Daily model totals use UTC reporting dates. Recovery uses dated daily totals only. Activity and usage references use an opaque identifier for the stats-cache path. The bundled version 13 upgrade replaces legacy Claude paths in place when JiStats opens the database, even when the cache has changed or is unavailable. The stats cache can support exact local counters. Provider quota, billing mode, and reset behavior remain unverified.
+### Subscription limits
+
+Claude Code can send JiStats its [status line](https://code.claude.com/docs/en/statusline) JSON. Enable Claude Code in JiStats, then configure this command in Claude Code's user settings, substituting the absolute executable path. Keep an existing status line by piping the same input to JiStats from your script and discarding its output.
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "C:/Tools/JiStats/JiStats.exe --claude-statusline"
+  }
+}
+```
+
+The command prints remaining percentages and writes only the [approved fields](local-redaction.md#claude-appendix) to `jistats-limits.json` beside the stats cache. It runs independently when invoked, even while JiStats is closed. Remove the command to stop producing this file. Turning off Claude Code in JiStats stops collection by the dashboard. JiStats never edits Claude settings.
+
+Only reported five-hour and seven-day windows qualify. A missing reading does not imply a full balance. The timestamp records when the reported values last changed. Claude Code may reuse earlier data. Use a separate `CLAUDE_CONFIG_DIR` per profile and point both applications at the same directory. The status line does not identify the account. Activity counters remain the fallback when no usable limit is available.
+
+### Local activity
+
+[ClaudeCodeLocalParser](../../src/providers/claude/ClaudeCodeLocalParser.cpp) reads aggregate activity and token data from `~/.claude/stats-cache.json` and bounded metadata from `~/.claude/settings.json`. [ClaudeCodeAdapter](../../src/providers/claude/ClaudeCodeAdapter.cpp) uses these inputs for local activity and usage. Set `CLAUDE_CONFIG_DIR` before starting JiStats to use a different Claude configuration directory. Daily model totals use UTC reporting dates. Recovery uses dated daily totals only. Activity and usage references use an opaque identifier for the stats-cache path. The bundled version 13 upgrade replaces legacy Claude paths in place when JiStats opens the database, even when the cache has changed or is unavailable. The stats cache can support exact local counters. The activity cache alone cannot establish subscription limits, billing mode or reset times.
 
 Existing Claude backfill rows retain their original timestamps. Replaying a day previously saved at local midnight can add a UTC-dated row for the same totals. Reports that include both timestamps can count those tokens twice.
 

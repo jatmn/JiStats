@@ -150,8 +150,9 @@ const wchar_t* codexAttributionSettingsInfo(CodexAttributionSaveError saveError)
         case CodexAttributionSaveError::Enable:
             return L"JiStats could not enable Codex model attribution. Select the checkbox to try again.";
         case CodexAttributionSaveError::None:
-            return L"Subscription tracking reads Codex rollouts for quota and throughput. "
-                   L"Model attribution reads model names and token counts from your local Codex state database.";
+            return L"JiStats reads the limits reported by Codex for your ChatGPT plan. Separate chat limits are "
+                   L"unavailable. "
+                   L"Model attribution reads model names and token counts from the local Codex database.";
     }
     return L"";
 }
@@ -246,13 +247,8 @@ std::string aboutDialogSubtitleText() {
 std::string buildAboutDialogBodyText(const DashboardViewModel& model) {
     std::ostringstream stream;
     stream << "Version: " << aboutDialogVersionLabel(model) << "\r\n";
-    stream << "Status: Early implementation\r\n\r\n";
-    stream << "Provider scope:\r\n";
-    stream << "OpenAI / Codex, MiniMax, Claude Code, Kimi Code, Grok, and Cursor\r\n";
-    stream << "All provider integrations are optional and disabled by default until enabled in Settings.\r\n";
-    stream << "OpenAI and MiniMax ship with subscription-level support in v1.0.\r\n";
-    stream << "OpenAI API-platform import and broader MiniMax PAYG support remain follow-on refinement.\r\n";
-    stream << "Claude Code and Kimi Code ship as bounded local-first providers for v1.0.\r\n\r\n";
+    stream << "Monitor subscription limits and review activity on this PC.\r\n"
+              "Open Settings to choose which providers to track.\r\n\r\n";
     stream << "License:\r\n";
     stream << "First-party code is Apache-2.0 with Commons Clause.\r\n";
     stream << "See LICENSE and THIRD_PARTY_NOTICES.md for details.";
@@ -474,7 +470,7 @@ std::vector<std::string> providerQuotaColumnHeaders() {
 }
 
 std::vector<std::string> preferencesTabLabels() {
-    return {"General", "OpenAI", "MiniMax", "Claude Code", "Kilo Code", "Kimi Code", "Grok / Cursor"};
+    return {"General", "OpenAI", "MiniMax", "Claude Code", "Kimi Code", "Grok / Cursor"};
 }
 
 bool isExternalSubscriptionQuota(const QuotaInfo& quota) {
@@ -497,6 +493,8 @@ std::string normalizedQuotaPlanLabel(const ProviderStatus& provider, const Quota
     if (provider.providerKey == "openai" && quota.planName == "API Usage") {
         return "Subscription";
     }
+    if (quota.providerSurface == "claude_subscription_statusline")
+        return "Subscription";
     if (quota.providerSurface == "claude_code_local_stats") {
         return "Local Activity";
     }
@@ -509,8 +507,10 @@ std::string normalizedQuotaPlanLabel(const ProviderStatus& provider, const Quota
 std::string normalizedUsageSummaryLabel(const ProviderStatus& provider, const QuotaInfo& quota) {
     const std::string normalizedPlan = normalizedQuotaPlanLabel(provider, quota);
     if (provider.providerKey == "openai" && normalizedPlan == "Subscription") {
-        return "OpenAI Subscription";
+        return "ChatGPT / Codex";
     }
+    if (quota.providerSurface == "claude_subscription_statusline")
+        return "Claude Code";
     if (provider.providerKey == "kimi" && normalizedPlan == "Subscription") {
         return "Kimi Subscription";
     }
@@ -550,8 +550,9 @@ bool isKimiSubscriptionQuota(const ProviderStatus& provider, const QuotaInfo& qu
 }
 
 bool isPairedSubscriptionQuotaSummary(const ProviderStatus& provider, const QuotaInfo& quota) {
-    return (isOpenAISubscriptionQuota(provider, quota) || isKimiSubscriptionQuota(provider, quota)) &&
-        quota.secondaryRemainingPercentage >= 0.0;
+    return (isOpenAISubscriptionQuota(provider, quota) || isKimiSubscriptionQuota(provider, quota) ||
+            quota.providerSurface == "claude_subscription_statusline") &&
+           quota.secondaryRemainingPercentage >= 0.0;
 }
 
 bool isStandaloneSecondaryQuotaRow(const ProviderStatus& provider,
@@ -588,6 +589,8 @@ double normalizedUsedPercentage(const QuotaInfo& quota) {
 }
 
 std::string quotaSourceLabel(const QuotaInfo& quota) {
+    if (quota.providerSurface == "claude_subscription_statusline")
+        return "Claude status line";
     if (quota.isBackfilled) {
         return "Backfilled";
     }
@@ -629,7 +632,8 @@ std::string providerQuotaUsedValue(const QuotaInfo& quota) {
 
 std::string providerQuotaLimitValue(const QuotaInfo& quota) {
     if (quota.providerSurface == "openai_subscription_codex_local" ||
-        quota.providerSurface == "kimi_subscription_api" || isExternalSubscriptionQuota(quota)) {
+        quota.providerSurface == "kimi_subscription_api" || quota.providerSurface == "claude_subscription_statusline" ||
+        isExternalSubscriptionQuota(quota)) {
         return "100%";
     }
     return formatOptionalNumber(quota.limit);
@@ -637,7 +641,8 @@ std::string providerQuotaLimitValue(const QuotaInfo& quota) {
 
 std::string providerQuotaRemainingValue(const QuotaInfo& quota) {
     if (quota.providerSurface == "openai_subscription_codex_local" ||
-        quota.providerSurface == "kimi_subscription_api" || isExternalSubscriptionQuota(quota)) {
+        quota.providerSurface == "kimi_subscription_api" || quota.providerSurface == "claude_subscription_statusline" ||
+        isExternalSubscriptionQuota(quota)) {
         return formatPercentageLabel(quota.remainingPercentage);
     }
     return formatOptionalNumber(quota.remaining);
@@ -673,6 +678,40 @@ const std::vector<QuotaInfo>& dashboardQuotas(const ProviderStatus& provider) {
     return provider.lastKnownQuota ? provider.lastKnownQuota->quotas : provider.quotas;
 }
 
+std::string quotaWindowLabel(const ProviderStatus& provider, const QuotaInfo& quota, const std::string& window,
+                             bool secondary = false) {
+    if (quota.providerSurface == "claude_subscription_statusline" && window == "interval")
+        return "5-hour";
+    if (isOpenAISubscriptionQuota(provider, quota)) {
+        const auto start = secondary ? quota.secondaryWindowStart : quota.windowStart;
+        const auto end = secondary ? quota.secondaryWindowResetAt : quota.windowResetAt;
+        if (start > 0 && end > start) {
+            const auto seconds = end - start;
+            if (seconds % 86400 == 0)
+                return std::to_string(seconds / 86400) + "-day";
+            if (seconds % 3600 == 0)
+                return std::to_string(seconds / 3600) + "-hour";
+            if (seconds % 60 == 0)
+                return std::to_string(seconds / 60) + "-minute";
+        }
+    }
+    // Older snapshots can lack exact duration information.
+    if ((isOpenAISubscriptionQuota(provider, quota) && (window == "interval" || (secondary && window == "weekly"))) ||
+        (isKimiSubscriptionQuota(provider, quota) && window == "interval")) {
+        return secondary ? "Secondary window" : "Primary window";
+    }
+    if (window == "weekly") {
+        return "7-day";
+    }
+    if (window == "daily") {
+        return "Daily";
+    }
+    if (window == "monthly") {
+        return "Monthly";
+    }
+    return "Plan";
+}
+
 std::vector<ProviderQuotaRowData> buildProviderQuotaRows(const DashboardViewModel& model) {
     std::vector<ProviderQuotaRowData> rows;
     std::map<std::string, int> providerCounts;
@@ -704,10 +743,24 @@ std::vector<ProviderQuotaRowData> buildProviderQuotaRows(const DashboardViewMode
         for (const auto& quota : quotas) {
             const std::string reading = baseLastSync + " (" + quotaSyncSourceLabel(quota) + ")";
             rows.push_back(ProviderQuotaRowData{
-                {providerLabel, providerState, quotaSourceLabel(quota), quota.windowType, providerQuotaUsedValue(quota),
-                 providerQuotaLimitValue(quota), providerQuotaRemainingValue(quota), quota.confidenceTier, reading},
+                {providerLabel, providerState, quotaSourceLabel(quota),
+                 isOpenAISubscriptionQuota(provider, quota) || quota.providerSurface == "claude_subscription_statusline"
+                     ? quotaWindowLabel(provider, quota, quota.windowType)
+                     : quota.windowType,
+                 providerQuotaUsedValue(quota), providerQuotaLimitValue(quota), providerQuotaRemainingValue(quota),
+                 quota.confidenceTier, reading},
                 provider.providerKey,
                 provider.accountId});
+            // Codex supplies a paired reading. Other providers already publish separate detail rows.
+            if (isOpenAISubscriptionQuota(provider, quota) && isPairedSubscriptionQuotaSummary(provider, quota)) {
+                const double remaining = quota.secondaryRemainingPercentage;
+                rows.push_back(ProviderQuotaRowData{{providerLabel, providerState, quotaSourceLabel(quota),
+                                                     quotaWindowLabel(provider, quota, quota.secondaryWindowType, true),
+                                                     formatPercentageLabel(100 - remaining), "100%",
+                                                     formatPercentageLabel(remaining), quota.confidenceTier, reading},
+                                                    provider.providerKey,
+                                                    provider.accountId});
+            }
         }
     }
 
@@ -750,40 +803,23 @@ const ProviderStatus* findProviderStatusSummary(
     return it == model.providers.end() ? nullptr : &(*it);
 }
 
-std::string localProviderSettingsTitle(const std::string& providerKey) {
-    if (providerKey == "claude_code") {
-        return "Claude Code Local Tracking";
-    }
-    if (providerKey == "kimi") {
-        return "Kimi Code Local Tracking";
-    }
-    return "Local Provider Tracking";
-}
-
 std::string localProviderToggleLabel(const std::string& providerKey) {
     if (providerKey == "claude_code") {
-        return "Enable Claude Code local tracking";
+        return "Track Claude Code activity and quota";
     }
     if (providerKey == "kimi") {
-        return "Enable Kimi Code local tracking";
+        return "Track Kimi Code activity and quota";
     }
     return "Enable local tracking";
 }
 
 std::string localProviderSettingsInfoText(const std::string& providerKey) {
     if (providerKey == "claude_code") {
-        return "JiStats reads only approved Claude Code aggregate/runtime artifacts. "
-               "Local activity may be exact for what Claude recorded locally, but provider-exact "
-               "quota truth and provider-mode classification still remain Estimated or Unknown "
-               "unless Anthropic exposes a separately validated corroborating signal.";
+        return "Track local activity from the Claude Code stats cache. For 5-hour and 7-day limits, "
+               "set Claude Code's status line command to the full path of JiStats.exe followed by --claude-statusline.";
     }
-    if (providerKey == "kimi") {
-        return "JiStats reads only approved Kimi runtime/task/notification metadata. "
-               "That local evidence can support exact local activity summaries, but provider-exact "
-               "quota truth still remains Estimated or Unknown unless a separately validated Kimi "
-               "signal can corroborate it.";
-    }
-    return "JiStats uses approved local-first provider evidence only.";
+    return "Track local tasks and sessions. Sign in to Kimi Code for subscription limits. "
+           "JiStats uses the Kimi sign-in and saves refreshed credentials in Kimi's credential file.";
 }
 
 std::string localProviderSettingsStatusText(
@@ -793,62 +829,22 @@ std::string localProviderSettingsStatusText(
         providerKey == "claude_code"
             ? model.preferences.claudeCodeEnabled
             : model.preferences.kimiCodeEnabled;
-    const bool detected =
-        providerKey == "claude_code"
-            ? model.claudeCodeLocallyDetected
-            : model.kimiCodeLocallyDetected;
-
-    std::ostringstream stream;
-    stream << "Status: " << (enabled ? "Tracking enabled" : "Tracking disabled");
-    if (detected) {
-        stream << " | Local artifacts detected";
-    } else {
-        stream << " | Waiting for local artifacts";
+    if (!enabled)
+        return "Tracking is off";
+    const auto* provider = findProviderStatusSummary(model, providerKey);
+    if (!provider)
+        return "Waiting for activity";
+    if (provider->quotaSource == "claude_subscription_statusline") {
+        return "Claude Code status line  /  " + providerStateLabel(provider->state);
     }
-
-    const ProviderStatus* provider = findProviderStatusSummary(model, providerKey);
-    if (provider != nullptr && enabled) {
-        stream << " | Runtime " << providerStateLabel(provider->state);
+    if (provider->quotaSource == "kimi_subscription_api") {
+        return "Kimi subscription  /  " + providerStateLabel(provider->state);
     }
-
-    return stream.str();
+    return "Local activity  /  " + providerStateLabel(provider->state);
 }
 
-std::string localProviderSettingsDetailText(
-    const DashboardViewModel& model,
-    const std::string& providerKey) {
-    const bool enabled =
-        providerKey == "claude_code"
-            ? model.preferences.claudeCodeEnabled
-            : model.preferences.kimiCodeEnabled;
-    const bool detected =
-        providerKey == "claude_code"
-            ? model.claudeCodeLocallyDetected
-            : model.kimiCodeLocallyDetected;
-    const std::string detectionMessage =
-        providerKey == "claude_code"
-            ? model.claudeCodeDetectionMessage
-            : model.kimiCodeDetectionMessage;
-
-    std::ostringstream stream;
-    if (!detectionMessage.empty()) {
-        stream << detectionMessage;
-    } else if (detected) {
-        stream << "Approved local artifacts were detected.";
-    } else {
-        stream << "Local artifacts have not been detected yet.";
-    }
-
-    stream << " ";
-    if (enabled) {
-        stream << "While enabled, this provider may appear in the dashboard, reports, and taskbar "
-                  "when JiStats has approved local evidence.";
-    } else {
-        stream << "While disabled, JiStats hides this provider from dashboard and taskbar surfaces "
-                  "without changing the bounded local-first parser rules.";
-    }
-
-    return stream.str();
+std::string localProviderSettingsDetailText(const DashboardViewModel& model, const std::string& providerKey) {
+    return providerKey == "claude_code" ? model.claudeCodeDetectionMessage : model.kimiCodeDetectionMessage;
 }
 
 std::string miniMaxCredentialStatusLabel(const MiniMaxCredentialProfileSummary* summary) {
@@ -962,32 +958,15 @@ void setListViewItemText(HWND listView, int rowIndex, int columnIndex, const std
 
 bool isSubscriptionProvider(const ProviderStatus& provider) {
     const auto& key = provider.providerKey;
-    return key == "openai" || key == "minimax" || key == "kimi" || key == "grok" || key == "cursor";
+    return key == "openai" || key == "minimax" || key == "kimi" || key == "grok" || key == "cursor" ||
+           (key == "claude_code" && provider.quotaSource == "claude_subscription_statusline");
 }
 
 bool isSubscriptionQuota(const ProviderStatus& provider, const QuotaInfo& quota) {
     return isOpenAISubscriptionQuota(provider, quota) || isKimiSubscriptionQuota(provider, quota) ||
            isMiniMaxCodingPlanQuota(provider, quota) || isMiniMaxTokenPlanQuota(provider, quota) ||
-           isExternalSubscriptionQuota(quota) || quota.providerSurface.empty();
-}
-
-std::string quotaWindowLabel(const ProviderStatus& provider, const QuotaInfo& quota, const std::string& window,
-                             bool secondary = false) {
-    // Codex secondary types also cover durations shorter than a week.
-    if ((isOpenAISubscriptionQuota(provider, quota) && (window == "interval" || (secondary && window == "weekly"))) ||
-        (isKimiSubscriptionQuota(provider, quota) && window == "interval")) {
-        return secondary ? "Secondary window" : "Primary window";
-    }
-    if (window == "weekly") {
-        return "7-day";
-    }
-    if (window == "daily") {
-        return "Daily";
-    }
-    if (window == "monthly") {
-        return "Monthly";
-    }
-    return "Plan";
+           quota.providerSurface == "claude_subscription_statusline" || isExternalSubscriptionQuota(quota) ||
+           quota.providerSurface.empty();
 }
 
 std::string quotaResetLabel(std::time_t reset) {
@@ -1000,8 +979,9 @@ std::string quotaStatusLabel(const ProviderStatus& provider) {
         return provider.state == ProviderState::Live ? "Update time unknown"
                                                      : providerStateLabel(provider.state) + " / Update time unknown";
     }
-    const std::string state = provider.state == ProviderState::Live ? "Updated" : providerStateLabel(provider.state);
-    return state + " / " + formatSystemDateTime(sync, TIME_NOSECONDS);
+    const auto stamp = formatSystemDateTime(sync, TIME_NOSECONDS);
+    return provider.state == ProviderState::Live ? "Updated " + stamp
+                                                 : providerStateLabel(provider.state) + " / " + stamp;
 }
 
 std::vector<UsageProgressSummary> buildUsageProgressSummaries(const DashboardViewModel& model) {
@@ -1051,7 +1031,11 @@ std::vector<UsageProgressSummary> buildUsageProgressSummaries(const DashboardVie
                 summary.secondaryOverlayText = quotaWindowLabel(provider, quota, quota.secondaryWindowType, true) +
                                                ": " + formatPercentageLabel(summary.secondaryPercentage) + " remaining";
                 summary.secondaryResetText = quotaResetLabel(quota.secondaryWindowResetAt);
-                detail << " | Weekly " << formatPercentageLabel(quota.secondaryRemainingPercentage) << " remaining";
+                detail << " | "
+                       << (quota.secondaryWindowType == "weekly"
+                               ? "Weekly"
+                               : quotaWindowLabel(provider, quota, quota.secondaryWindowType, true))
+                       << " " << formatPercentageLabel(quota.secondaryRemainingPercentage) << " remaining";
                 if (quota.secondaryWindowResetAt > 0) {
                     detail << " (resets " << formatResetTimeLabel(quota.secondaryWindowResetAt) << ")";
                 }
@@ -1180,7 +1164,23 @@ public:
     HWND updatedValue = nullptr;
     HWND usageGroup = nullptr;
     HWND quotaEmptyText = nullptr;
+    struct SetupAction {
+        const wchar_t* label;
+        const wchar_t* description;
+        int preferencesTab;
+        HWND button = nullptr;
+        HWND hint = nullptr;
+    };
+    std::array<SetupAction, 6> setupActions{{
+        {L"ChatGPT / Codex", L"Codex allowance and token usage", 1},
+        {L"MiniMax", L"Coding Plan or Token Plan", 2},
+        {L"Claude Code", L"Local activity and status line limits", 3},
+        {L"Kimi Code", L"Local tasks and subscription limits", 4},
+        {L"Grok / Cursor", L"xAI and Cursor allowances", 5},
+        {L"Import ChatGPT history...", L"From an extracted conversations.json", 0},
+    }};
     HWND activityGroup = nullptr;
+    HWND activityWindows = nullptr;
     HWND activityText = nullptr;
     HWND codexThroughputGroup = nullptr;
     HWND codexThroughputText = nullptr;
@@ -1199,8 +1199,6 @@ public:
     POINT modelChartHoverCursor{};
     ModelChartPointHit modelChartHoverHit;
     bool modelChartTrackingMouse = false;
-    ULONGLONG nextDashboardChartRefreshTick = 0;
-    HWND chartCountdownHoverWindow = nullptr;
     HWND providersGroup = nullptr;
     HWND providerList = nullptr;
     HWND statusBar = nullptr;
@@ -1247,8 +1245,6 @@ public:
     HWND claudeCodeEnableCheckbox = nullptr;
     HWND claudeCodeStatus = nullptr;
     HWND claudeCodeDetail = nullptr;
-    HWND futureProviderGroup = nullptr;
-    HWND futureProviderInfo = nullptr;
     HWND externalSubscriptionsGroup = nullptr;
     HWND externalSubscriptionsInfo = nullptr;
     HWND grokSubscriptionCheckbox = nullptr;
@@ -1285,9 +1281,12 @@ public:
         int openAiModelRows = 0;
         int hicapModelRows = 0;
         int activityRows = 0;
+        bool setup = false;
+        bool throughput = false;
 
         bool operator==(const OverviewLayout& other) const {
-            return offlineNoticeMessage == other.offlineNoticeMessage &&
+            return setup == other.setup && throughput == other.throughput &&
+                   offlineNoticeMessage == other.offlineNoticeMessage &&
                    offlineNoticeVisible == other.offlineNoticeVisible &&
                    offlineRetryAvailable == other.offlineRetryAvailable && openAiModelRows == other.openAiModelRows &&
                    hicapModelRows == other.hicapModelRows && activityRows == other.activityRows;
@@ -1397,10 +1396,10 @@ public:
     static constexpr int kShellDialogCloseButtonId = 1105;
     static constexpr int kUsageBarBaseId = 1200;
     static constexpr UINT_PTR kDashboardChartRefreshTimerId = 1300;
-    static constexpr UINT kDashboardChartCountdownTimerMs = 1000;
     static constexpr UINT kDashboardChartRefreshIntervalMs = 60 * 1000;
-    static constexpr int kDefaultWidth = 1040;
-    static constexpr int kDefaultHeight = 820;
+    static constexpr int kSetupActionId = 1020;
+    static constexpr int kDefaultWidth = 940;
+    static constexpr int kDefaultHeight = 580;
     static constexpr int kMinWidth = 620;
     static constexpr int kMinHeight = 460;
     static constexpr int kAnalysisDefaultWidth = 1360;
@@ -1762,13 +1761,10 @@ public:
         const auto setFont = [](HWND control, HFONT font) {
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         };
-        const HWND bodyControls[] = {historyButton,      dashboardSettingsButton,
-                                     recoveryValue,      scheduledExportValue,
-                                     updatedValue,       offlineNoticeMessage,
-                                     offlineRetryButton, offlineDismissButton,
-                                     quotaEmptyText,     activityText,
-                                     openAiUsageText,    hicapUsageText,
-                                     providerList,       statusBar};
+        const HWND bodyControls[] = {
+            historyButton,        dashboardSettingsButton, recoveryValue,        scheduledExportValue, updatedValue,
+            offlineNoticeMessage, offlineRetryButton,      offlineDismissButton, quotaEmptyText,       activityText,
+            activityWindows,      openAiUsageText,         hicapUsageText,       providerList,         statusBar};
         for (HWND control : bodyControls) {
             setFont(control, dashboardBodyFont);
         }
@@ -1786,6 +1782,10 @@ public:
             setFont(row.label, dashboardLabelFont);
             setFont(row.status, dashboardBodyFont);
             setFont(row.bar, dashboardBodyFont);
+        }
+        for (const auto& action : setupActions) {
+            setFont(action.button, dashboardLabelFont);
+            setFont(action.hint, dashboardBodyFont);
         }
         setFont(titleLabel, dashboardTitleFont);
         setFont(mainTab, dashboardLabelFont);
@@ -2136,19 +2136,11 @@ public:
             owner = window;
         }
 
-        HWND hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW,
-            analysisWindowClassName(),
-            L"JiStats Analysis",
-            WS_OVERLAPPEDWINDOW | WS_VSCROLL,
-            rect.left,
-            rect.top,
-            rect.left == CW_USEDEFAULT ? kAnalysisDefaultWidth : rect.right - rect.left,
-            rect.top == CW_USEDEFAULT ? kAnalysisDefaultHeight : rect.bottom - rect.top,
-            owner,
-            nullptr,
-            GetModuleHandleW(nullptr),
-            this);
+        HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, analysisWindowClassName(), L"JiStats History",
+                                    WS_OVERLAPPEDWINDOW | WS_VSCROLL, rect.left, rect.top,
+                                    rect.left == CW_USEDEFAULT ? kAnalysisDefaultWidth : rect.right - rect.left,
+                                    rect.top == CW_USEDEFAULT ? kAnalysisDefaultHeight : rect.bottom - rect.top, owner,
+                                    nullptr, GetModuleHandleW(nullptr), this);
         if (hwnd == nullptr) {
             return;
         }
@@ -2177,30 +2169,18 @@ public:
 
     void syncMainTabVisibility() {
         const bool overview = selectedMainTab == 0;
-        const HWND overviewControls[] = {appGroup,
-                                         connectionLabel,
-                                         connectionValue,
-                                         recoveryLabel,
-                                         recoveryValue,
-                                         scheduledExportLabel,
-                                         scheduledExportValue,
-                                         updatedLabel,
-                                         updatedValue,
-                                         usageGroup,
-                                         codexThroughputGroup,
-                                         codexThroughputText,
-                                         codexThroughputAveragesText,
-                                         codexThroughputTotalsText,
-                                         codexThroughputChart,
-                                         openAiUsageGroup,
-                                         openAiUsageText,
-                                         openAiUsageChart,
-                                         hicapUsageGroup,
-                                         hicapUsageText,
-                                         hicapUsageChart};
-        for (HWND control : overviewControls) {
-            ShowWindow(control, overview ? SW_SHOWNA : SW_HIDE);
-        }
+        const auto show = [overview](bool enabled, std::initializer_list<HWND> controls) {
+            for (HWND control : controls)
+                ShowWindow(control, overview && enabled ? SW_SHOWNA : SW_HIDE);
+        };
+        show(true, {appGroup, connectionLabel, connectionValue, recoveryLabel, recoveryValue, scheduledExportLabel,
+                    scheduledExportValue, updatedLabel, updatedValue, usageGroup});
+        for (const auto& action : setupActions)
+            show(overviewLayout.setup, {action.button, action.hint});
+        show(overviewLayout.throughput, {codexThroughputGroup, codexThroughputText, codexThroughputAveragesText,
+                                         codexThroughputTotalsText, codexThroughputChart});
+        show(overviewLayout.openAiModelRows > 0, {openAiUsageGroup, openAiUsageText, openAiUsageChart});
+        show(overviewLayout.hicapModelRows > 0, {hicapUsageGroup, hicapUsageText, hicapUsageChart});
         ShowWindow(offlineRetryButton, overview && overviewLayout.offlineRetryAvailable ? SW_SHOWNA : SW_HIDE);
         for (HWND control : {offlineNoticeTitle, offlineNoticeMessage, offlineDismissButton}) {
             ShowWindow(control, overview && overviewLayout.offlineNoticeVisible ? SW_SHOWNA : SW_HIDE);
@@ -2212,7 +2192,7 @@ public:
             ShowWindow(usageRows[index].bar, flag);
         }
         ShowWindow(quotaEmptyText, overview && quotaRowCount == 0 ? SW_SHOWNA : SW_HIDE);
-        for (HWND control : {activityGroup, activityText}) {
+        for (HWND control : {activityGroup, activityWindows, activityText}) {
             ShowWindow(control, overview && overviewLayout.activityRows > 0 ? SW_SHOWNA : SW_HIDE);
         }
         for (HWND control : {providersGroup, providerList}) {
@@ -2220,21 +2200,13 @@ public:
         }
     }
 
-    std::wstring futureProviderPlaceholderText() const {
-        const auto labels = preferencesTabLabels();
-        const size_t index = static_cast<size_t>(std::clamp(selectedPreferencesTab, 0, static_cast<int>(labels.size()) - 1));
-        const std::string providerName = labels[index];
-        return utf8ToWide(providerName + " subscription tracking is planned.");
-    }
-
     void syncPreferencesTabVisibility() {
         const int generalFlag = selectedPreferencesTab == 0 ? SW_SHOW : SW_HIDE;
         const int openAIFlag = selectedPreferencesTab == 1 ? SW_SHOW : SW_HIDE;
         const int miniMaxFlag = selectedPreferencesTab == 2 ? SW_SHOW : SW_HIDE;
         const int claudeFlag = selectedPreferencesTab == 3 ? SW_SHOW : SW_HIDE;
-        const int futureFlag = selectedPreferencesTab == 4 ? SW_SHOW : SW_HIDE;
-        const int kimiFlag = selectedPreferencesTab == 5 ? SW_SHOW : SW_HIDE;
-        const int externalSubscriptionsFlag = selectedPreferencesTab == 6 ? SW_SHOW : SW_HIDE;
+        const int kimiFlag = selectedPreferencesTab == 4 ? SW_SHOW : SW_HIDE;
+        const int externalSubscriptionsFlag = selectedPreferencesTab == 5 ? SW_SHOW : SW_HIDE;
 
         const HWND generalControls[] = {
             preferencesGeneralGroup,
@@ -2301,19 +2273,6 @@ public:
         for (HWND control : claudeControls) {
             if (control != nullptr) {
                 ShowWindow(control, claudeFlag);
-            }
-        }
-
-        if (futureProviderGroup != nullptr) {
-            ShowWindow(futureProviderGroup, futureFlag);
-        }
-        if (futureProviderInfo != nullptr) {
-            ShowWindow(futureProviderInfo, futureFlag);
-            if (futureFlag == SW_SHOW) {
-                const auto labels = preferencesTabLabels();
-                const size_t index = static_cast<size_t>(std::clamp(selectedPreferencesTab, 0, static_cast<int>(labels.size()) - 1));
-                setWindowText(futureProviderGroup, utf8ToWide(labels[index] + " Subscription"));
-                setWindowText(futureProviderInfo, futureProviderPlaceholderText());
             }
         }
 
@@ -2455,7 +2414,7 @@ public:
                      viewportHeight, SWP_NOZORDER | SWP_NOACTIVATE);
 
         // Bottom of each tab's controls plus padding, in logical pixels.
-        constexpr std::array minimumPageHeights{388, 174, 358, 280, 168, 280, 184};
+        constexpr std::array minimumPageHeights{388, 174, 358, 280, 280, 184};
         const int pageHeight = std::max(viewportHeight, px(minimumPageHeights[selectedPreferencesTab]));
         SCROLLINFO scroll{sizeof(scroll), SIF_RANGE | SIF_PAGE};
         scroll.nMax = pageHeight - 1;
@@ -2599,13 +2558,6 @@ public:
             MoveWindow(claudeCodeDetail, innerLeft, innerTop + px(166), innerWidth - px(12), px(84), TRUE);
         }
 
-        if (futureProviderGroup != nullptr) {
-            MoveWindow(futureProviderGroup, pageLeft, pageTop, pageWidth, pageHeight, TRUE);
-        }
-        if (futureProviderInfo != nullptr) {
-            MoveWindow(futureProviderInfo, innerLeft, innerTop + px(18), innerWidth - px(12), px(120), TRUE);
-        }
-
         if (externalSubscriptionsGroup != nullptr) {
             MoveWindow(externalSubscriptionsGroup, pageLeft, pageTop, pageWidth, pageHeight, TRUE);
             MoveWindow(externalSubscriptionsInfo, innerLeft, innerTop + px(8), innerWidth - px(12), px(80), TRUE);
@@ -2673,7 +2625,7 @@ public:
         }
 
         AppendMenuW(fileMenu, MF_STRING, kMenuFileSettingsId, L"&Settings...");
-        AppendMenuW(fileMenu, MF_STRING, kMenuFileImportOpenAIId, L"Import OpenAI &Export...");
+        AppendMenuW(fileMenu, MF_STRING, kMenuFileImportOpenAIId, L"Import &ChatGPT history...");
         AppendMenuW(fileMenu, MF_STRING, kMenuFileExportHtmlId, L"Export HTML &Report...");
         AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(fileMenu, MF_STRING, kMenuFileExitId, L"E&xit");
@@ -3146,9 +3098,15 @@ public:
         offlineDismissButton =
             add(page, L"BUTTON", L"Dismiss", WS_TABSTOP | BS_PUSHBUTTON | BS_NOTIFY, kOfflineDismissButtonId);
         usageGroup = add(page, L"STATIC", L"Subscription quota");
-        quotaEmptyText =
-            add(page, L"STATIC", L"No subscription quota reported yet. Manage provider tracking in Settings.");
+        quotaEmptyText = add(page, L"STATIC", L"");
+        for (size_t i = 0; i < setupActions.size(); ++i) {
+            auto& action = setupActions[i];
+            action.button = add(page, L"BUTTON", action.label, WS_TABSTOP | BS_PUSHBUTTON | BS_NOTIFY,
+                                kSetupActionId + static_cast<int>(i));
+            action.hint = add(page, L"STATIC", action.description, SS_CENTER | SS_NOPREFIX);
+        }
         activityGroup = add(page, L"STATIC", L"Recorded activity");
+        activityWindows = add(page, L"STATIC", L"", SS_NOPREFIX);
         activityText = add(page, L"STATIC", L"", SS_NOPREFIX);
 
         codexThroughputGroup = add(page, L"STATIC", L"Codex throughput");
@@ -3168,7 +3126,7 @@ public:
         openAiUsageChart = addChart();
         hicapUsageChart = addChart();
 
-        providersGroup = add(page, L"STATIC", L"Provider details");
+        providersGroup = add(page, L"STATIC", L"Usage by provider and account");
         providerList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                                        WS_CHILD | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 0,
                                        0, page, nullptr, instance, nullptr);
@@ -3268,7 +3226,11 @@ public:
         const bool stackQuota = innerWidth < px(540);
         const int quotaRowHeight = px(stackQuota ? 83 : 56);
         const int quotaTop = px(3) + (notice ? noticeHeight + gap : 0);
-        const int quotaHeight = px(45) + static_cast<int>(quotaRowCount) * quotaRowHeight;
+        const int setupColumns = innerWidth >= px(780) ? 3 : 2;
+        const int quotaHeight =
+            overviewLayout.setup
+                ? px(62 + 70 * (6 / setupColumns))
+                : (quotaRowCount == 0 ? px(63) : px(39) + static_cast<int>(quotaRowCount) * quotaRowHeight);
         const int activityTop = quotaTop + quotaHeight + gap;
         const bool showActivity = overviewLayout.activityRows > 0;
         const int activityHeight = px(34 + 17 * overviewLayout.activityRows);
@@ -3281,7 +3243,9 @@ public:
         const int summaryHeight = px(96);
         const int summaryBlockHeight = summaryColumns == 3 ? summaryHeight : 2 * summaryHeight + gap;
         const int throughputHeight = px(181) + summaryBlockHeight;
-        const bool twoColumns = cardWidth >= px(830);
+        const bool openAi = overviewLayout.openAiModelRows > 0;
+        const bool hicap = overviewLayout.hicapModelRows > 0;
+        const bool twoColumns = openAi && hicap && cardWidth >= px(830);
         const auto summaryTextHeight = [&](int rows) { return px(std::max(34, (rows + 1) * 16 + 4)); };
         int openAiSummaryHeight = summaryTextHeight(overviewLayout.openAiModelRows);
         int hicapSummaryHeight = summaryTextHeight(overviewLayout.hicapModelRows);
@@ -3291,9 +3255,12 @@ public:
         const int openAiModelHeight = px(190) + openAiSummaryHeight;
         const int hicapModelHeight = px(190) + hicapSummaryHeight;
         const int modelWidth = twoColumns ? (cardWidth - gap) / 2 : cardWidth;
-        const int modelTop = throughputTop + throughputHeight + gap;
-        const int secondModelTop = twoColumns ? modelTop : modelTop + openAiModelHeight + gap;
-        const int contentHeight = secondModelTop + hicapModelHeight + px(14);
+        const int modelTop = throughputTop + (overviewLayout.throughput ? throughputHeight + gap : 0);
+        const int secondModelTop = modelTop + (openAi && !twoColumns ? openAiModelHeight + gap : 0);
+        const int contentHeight = (hicap    ? secondModelTop + hicapModelHeight
+                                   : openAi ? modelTop + openAiModelHeight
+                                            : modelTop - gap) +
+                                  px(14);
 
         overviewScroll = std::clamp(overviewScroll, 0, std::max(0, contentHeight - height));
         SCROLLINFO scroll{};
@@ -3331,7 +3298,16 @@ public:
         }
 
         card(0, usageGroup, left, quotaTop, cardWidth, quotaHeight);
-        move(quotaEmptyText, innerLeft, quotaTop + px(25), innerWidth, px(16));
+        move(quotaEmptyText, innerLeft, quotaTop + px(30), innerWidth, px(32));
+        if (overviewLayout.setup) {
+            const int width = (innerWidth - (setupColumns - 1) * gap) / setupColumns;
+            for (int i = 0; i < static_cast<int>(setupActions.size()); ++i) {
+                const int x = innerLeft + (i % setupColumns) * (width + gap);
+                const int y = quotaTop + px(56 + 70 * (i / setupColumns));
+                move(setupActions[i].button, x, y, width, px(30));
+                move(setupActions[i].hint, x, y + px(34), width, px(32));
+            }
+        }
         const int quotaLabelWidth = stackQuota ? innerWidth : std::clamp(innerWidth / 3, px(177), px(310));
         const int barOffset = stackQuota ? 0 : quotaLabelWidth + gap;
         for (size_t index = 0; index < quotaRowCount; ++index) {
@@ -3345,7 +3321,10 @@ public:
         overviewCards[1] = {};
         if (showActivity) {
             card(1, activityGroup, left, activityTop, cardWidth, activityHeight);
-            move(activityText, innerLeft, activityTop + px(27), innerWidth, activityHeight - px(30));
+            const auto labelWidth = px(144);
+            move(activityWindows, innerLeft, activityTop + px(27), labelWidth, activityHeight - px(30));
+            move(activityText, innerLeft + labelWidth, activityTop + px(27), innerWidth - labelWidth,
+                 activityHeight - px(30));
         }
 
         card(2, appGroup, left, statusTop, cardWidth, statusHeight);
@@ -3359,17 +3338,19 @@ public:
             move(values[index], x, y + px(18), std::max(0, columnWidth - px(8)), px(18));
         }
 
-        card(3, codexThroughputGroup, left, throughputTop, cardWidth, throughputHeight);
-        const HWND summaries[] = {codexThroughputText, codexThroughputAveragesText, codexThroughputTotalsText};
-        const int summaryWidth = std::max(0, (innerWidth - (summaryColumns - 1) * gap) / summaryColumns);
-        for (int index = 0; index < 3; ++index) {
-            const int x = innerLeft + (index % summaryColumns) * (summaryWidth + gap);
-            const int y = throughputTop + px(31) + (index / summaryColumns) * (summaryHeight + gap);
-            const int w = (index == 2 || index == summaryColumns - 1) ? innerLeft + innerWidth - x : summaryWidth;
-            move(summaries[index], x, y, std::max(0, w), summaryHeight);
+        overviewCards[3] = overviewCards[4] = overviewCards[5] = {};
+        if (overviewLayout.throughput) {
+            card(3, codexThroughputGroup, left, throughputTop, cardWidth, throughputHeight);
+            const HWND summaries[] = {codexThroughputText, codexThroughputAveragesText, codexThroughputTotalsText};
+            const int summaryWidth = std::max(0, (innerWidth - (summaryColumns - 1) * gap) / summaryColumns);
+            for (int index = 0; index < 3; ++index) {
+                const int x = innerLeft + (index % summaryColumns) * (summaryWidth + gap);
+                const int y = throughputTop + px(31) + (index / summaryColumns) * (summaryHeight + gap);
+                const int w = (index == 2 || index == summaryColumns - 1) ? innerLeft + innerWidth - x : summaryWidth;
+                move(summaries[index], x, y, std::max(0, w), summaryHeight);
+            }
+            move(codexThroughputChart, innerLeft, throughputTop + px(38) + summaryBlockHeight, innerWidth, px(132));
         }
-        move(codexThroughputChart, innerLeft, throughputTop + px(38) + summaryBlockHeight, innerWidth, px(132));
-
         const int secondX = twoColumns ? left + cardWidth - modelWidth : left;
         const auto modelCard = [&](size_t index, HWND title, HWND text, HWND chart, int x, int y, int summarySize,
                                    int cardHeight) {
@@ -3377,10 +3358,12 @@ public:
             move(text, x + inset, y + px(31), innerWidth - (cardWidth - modelWidth), summarySize);
             move(chart, x + inset, y + px(31) + summarySize, innerWidth - (cardWidth - modelWidth), px(144));
         };
-        modelCard(4, openAiUsageGroup, openAiUsageText, openAiUsageChart, left, modelTop, openAiSummaryHeight,
-                  openAiModelHeight);
-        modelCard(5, hicapUsageGroup, hicapUsageText, hicapUsageChart, secondX, secondModelTop, hicapSummaryHeight,
-                  hicapModelHeight);
+        if (openAi)
+            modelCard(4, openAiUsageGroup, openAiUsageText, openAiUsageChart, left, modelTop, openAiSummaryHeight,
+                      openAiModelHeight);
+        if (hicap)
+            modelCard(5, hicapUsageGroup, hicapUsageText, hicapUsageChart, secondX, secondModelTop, hicapSummaryHeight,
+                      hicapModelHeight);
     }
 
     void scrollOverview(UINT command) {
@@ -4015,8 +3998,11 @@ public:
         DashboardViewModel model = copyViewModel();
         switch (dialog) {
         case DashboardShellDialog::Help:
-            return L"Use File > Settings to change runtime preferences.\r\n\r\n"
-                L"Close the dashboard window to hide it to the tray, or use File > Exit when you want to stop JiStats.";
+            return L"Choose a provider in Settings to start tracking. Overview shows remaining quota. "
+                   L"Provider Details shows usage, sources and update times.\r\n\r\n"
+                   L"Choose History to filter by account and date. Use File to import ChatGPT history or export a "
+                   L"report.\r\n\r\n"
+                   L"Close the dashboard to keep tracking in the tray. Choose File > Exit to quit.";
         case DashboardShellDialog::About:
             return utf8ToWide(buildAboutDialogBodyText(model));
         default:
@@ -4123,17 +4109,18 @@ public:
     }
 
     void syncRecordedActivity(const DashboardViewModel& model) {
-        std::ostringstream activity;
+        std::ostringstream windows, activity;
         for (const auto& summary : model.runtimeSummaries) {
-            if (activity.tellp() > 0) {
+            if (windows.tellp() > 0) {
+                windows << "\r\n";
                 activity << "\r\n";
             }
-            activity << summary.label;
-            if (summary.label == "Today") {
-                activity << " (UTC)";
-            }
-            activity << "   " << summary.detail;
+            windows << summary.label;
+            if (summary.label == "Today")
+                windows << " (UTC)";
+            activity << summary.detail;
         }
+        setWindowText(activityWindows, windows.str());
         setWindowText(activityText, activity.str());
     }
 
@@ -4171,12 +4158,21 @@ public:
         const auto modelRows = [](const AnalysisProviderModelUsageChart& chart) {
             return chart.hasData ? static_cast<int>(std::min<size_t>(chart.series.size(), 6)) : 0;
         };
+        const auto& prefs = model.preferences;
+        const bool setup = !model.startupPending && !prefs.openaiSubscriptionTrackingEnabled &&
+                           !prefs.miniMaxSubscriptionTrackingEnabled && !prefs.claudeCodeEnabled &&
+                           !prefs.kimiCodeEnabled && !prefs.grokSubscriptionTrackingEnabled &&
+                           !prefs.cursorSubscriptionTrackingEnabled && !prefs.codexModelAttributionEnabled &&
+                           std::none_of(model.providers.begin(), model.providers.end(),
+                                        [](const auto& provider) { return provider.isEnabled; });
         OverviewLayout layout{utf8ToWide(model.offlineNoticeMessage),
                               model.offlineNoticeVisible,
                               model.offlineRetryAvailable,
                               modelRows(model.analysis.openAiCodexModelUsage),
                               modelRows(model.analysis.hicapCodexModelUsage),
-                              static_cast<int>(model.runtimeSummaries.size())};
+                              static_cast<int>(model.runtimeSummaries.size()),
+                              setup,
+                              model.analysis.codexThroughput.hasData || model.analysis.codexHourlyHistory.hasData};
         const bool layoutChanged = !(overviewLayout == layout);
         overviewLayout = std::move(layout);
         setWindowText(offlineNoticeMessage, overviewLayout.offlineNoticeMessage);
@@ -4207,6 +4203,18 @@ public:
                                                                      : localizeDisplayTimestamp(model.lastUpdateTime));
         setWindowText(updatedValue, updatedTooltipBody);
         const bool quotaRowsChanged = syncUsageProgress(model);
+        setWindowText(usageGroup, setup ? L"Get started" : quotaRowCount ? L"Subscription quota" : L"Tracking");
+        if (!quotaRowCount) {
+            setWindowText(
+                quotaEmptyText,
+                model.startupPending ? L"Loading saved readings..."
+                : setup ? L"Tracking is off. Choose a provider to open its settings or import past activity."
+                : prefs.claudeCodeEnabled ? L"Waiting for Claude Code limits. See Settings > Claude Code for setup."
+                : prefs.codexModelAttributionEnabled ? L"Model charts appear after new Codex activity."
+                                                     : L"No quota available yet. Check your provider in Settings.");
+        }
+        if (setup && model.runtimeState == RuntimeState::Unknown)
+            setWindowText(connectionValue, L"Tracking off");
         syncRecordedActivity(model);
         if (!mainControlsLaidOut || layoutChanged || quotaRowsChanged) {
             layoutMainControls();
@@ -4424,18 +4432,8 @@ public:
             hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
 
         preferencesInfo = CreateWindowExW(
-            0,
-            L"STATIC",
-            L"Taskbar overlay and startup behavior are app-wide settings. Provider-specific subscription controls live on their own tabs.",
-            WS_CHILD | WS_VISIBLE,
-            24,
-            34,
-            440,
-            36,
-            hwnd,
-            nullptr,
-            GetModuleHandleW(nullptr),
-            nullptr);
+            0, L"STATIC", L"Close the dashboard to keep tracking in the tray. Choose File > Exit to quit JiStats.",
+            WS_CHILD | WS_VISIBLE, 24, 34, 440, 36, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
 
         overlayCheckbox = CreateWindowExW(
             0,
@@ -4466,37 +4464,20 @@ public:
             nullptr);
 
         startupBackgroundCheckbox = CreateWindowExW(
-            0,
-            L"BUTTON",
-            L"Start in background (--background)",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            44,
-            140,
-            300,
-            22,
-            hwnd,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPreferencesStartupBackgroundCheckboxId)),
-            GetModuleHandleW(nullptr),
-            nullptr);
+            0, L"BUTTON", L"Start in the notification area", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 44, 140, 300, 22,
+            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPreferencesStartupBackgroundCheckboxId)),
+            GetModuleHandleW(nullptr), nullptr);
 
         scheduledExportGroup = CreateWindowExW(
             0, L"BUTTON", L"Scheduled HTML Export",
             WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 10, 188, 484, 190,
             hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
 
-        scheduledExportInfo = CreateWindowExW(
-            0,
-            L"STATIC",
-            L"JiStats can write a recurring HTML report from the current dashboard scope without relying on Windows Task Scheduler.",
-            WS_CHILD | WS_VISIBLE,
-            24,
-            212,
-            440,
-            36,
-            hwnd,
-            nullptr,
-            GetModuleHandleW(nullptr),
-            nullptr);
+        scheduledExportInfo =
+            CreateWindowExW(0, L"STATIC",
+                            L"While JiStats is running, save an HTML report using the provider, account and date range "
+                            L"selected in History.",
+                            WS_CHILD | WS_VISIBLE, 24, 212, 440, 36, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
 
         scheduledExportCheckbox = CreateWindowExW(
             0,
@@ -4606,26 +4587,15 @@ public:
             GetModuleHandleW(nullptr),
             nullptr);
 
-        openAISettingsGroup = CreateWindowExW(
-            0, L"BUTTON", L"OpenAI Subscription",
-            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 10, 10, 484, 170,
-            hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        openAISettingsGroup = CreateWindowExW(0, L"BUTTON", L"ChatGPT / Codex", WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 10,
+                                              10, 484, 170, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         openAISettingsInfo =
             CreateWindowExW(0, L"STATIC", codexAttributionSettingsInfo(CodexAttributionSaveError::None),
                             WS_CHILD | WS_VISIBLE, 24, 34, 440, 54, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         openaiSubscriptionCheckbox = CreateWindowExW(
-            0,
-            L"BUTTON",
-            L"Enable OpenAI subscription tracking/status",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            24,
-            96,
-            300,
-            22,
-            hwnd,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPreferencesOpenAISubscriptionCheckboxId)),
-            GetModuleHandleW(nullptr),
-            nullptr);
+            0, L"BUTTON", L"Track ChatGPT / Codex allowance and usage", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 24, 96,
+            300, 22, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPreferencesOpenAISubscriptionCheckboxId)),
+            GetModuleHandleW(nullptr), nullptr);
 
         codexModelAttributionCheckbox =
             CreateWindowExW(0, L"BUTTON", L"Enable Codex model attribution",
@@ -4633,10 +4603,8 @@ public:
                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPreferencesCodexModelAttributionCheckboxId)),
                             GetModuleHandleW(nullptr), nullptr);
 
-        claudeCodeGroup = CreateWindowExW(
-            0, L"BUTTON", L"Claude Code Local Tracking",
-            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 10, 10, 484, 170,
-            hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        claudeCodeGroup = CreateWindowExW(0, L"BUTTON", L"Claude Code", WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 10, 10,
+                                          484, 170, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         claudeCodeInfo = CreateWindowExW(
             0,
             L"STATIC",
@@ -4695,32 +4663,15 @@ public:
             WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 10, 192, 484, 240,
             hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
 
-        miniMaxAccountsInfo = CreateWindowExW(
-            0,
-            L"STATIC",
-            L"Secrets stay in Windows Credential Manager. JiStats stores only references and validation timestamps locally.",
-            WS_CHILD | WS_VISIBLE,
-            24,
-            216,
-            446,
-            32,
-            hwnd,
-            nullptr,
-            GetModuleHandleW(nullptr),
-            nullptr);
+        miniMaxAccountsInfo =
+            CreateWindowExW(0, L"STATIC",
+                            L"Choose your plan, enter the account name and key, then select Save. Keys stay in Windows "
+                            L"Credential Manager.",
+                            WS_CHILD | WS_VISIBLE, 24, 216, 446, 32, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         miniMaxSubscriptionCheckbox = CreateWindowExW(
-            0,
-            L"BUTTON",
-            L"Enable MiniMax subscription tracking/status",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            24,
-            254,
-            320,
-            22,
-            hwnd,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPreferencesMiniMaxSubscriptionCheckboxId)),
-            GetModuleHandleW(nullptr),
-            nullptr);
+            0, L"BUTTON", L"Track MiniMax subscription quota", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 24, 254, 320,
+            22, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPreferencesMiniMaxSubscriptionCheckboxId)),
+            GetModuleHandleW(nullptr), nullptr);
 
         miniMaxCodingStatus = CreateWindowExW(
             0,
@@ -4886,45 +4837,25 @@ public:
             GetModuleHandleW(nullptr),
             nullptr);
 
-        futureProviderGroup = CreateWindowExW(
-            0, L"BUTTON", L"Future Provider Subscription",
-            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 10, 10, 484, 170,
-            hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
-        futureProviderInfo = CreateWindowExW(
-            0,
-            L"STATIC",
-            L"",
-            WS_CHILD | WS_VISIBLE,
-            24,
-            42,
-            440,
-            96,
-            hwnd,
-            nullptr,
-            GetModuleHandleW(nullptr),
-            nullptr);
-
         externalSubscriptionsGroup = CreateWindowExW(0, L"BUTTON", L"Subscription Quota", WS_CHILD | BS_GROUPBOX, 0, 0,
                                                      0, 0, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
-        externalSubscriptionsInfo = CreateWindowExW(
-            0, L"STATIC",
-            L"Grok uses the account signed in with grok login. Cursor uses CURSOR_API_KEY or CURSOR_AUTH_TOKEN "
-            L"from JiStats' environment. Restart JiStats after changing a Cursor environment variable.",
-            WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        externalSubscriptionsInfo =
+            CreateWindowExW(0, L"STATIC",
+                            L"For xAI / Grok, sign in with grok login. Cursor uses CURSOR_API_KEY or CURSOR_AUTH_TOKEN "
+                            L"from JiStats' environment. Restart JiStats after changing a Cursor environment variable.",
+                            WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         auto makeSubscriptionCheckbox = [&](const wchar_t* label, int id) {
             return CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr),
                                    nullptr);
         };
         grokSubscriptionCheckbox =
-            makeSubscriptionCheckbox(L"Track Grok subscription quota", kPreferencesGrokSubscriptionCheckboxId);
+            makeSubscriptionCheckbox(L"Track xAI / Grok subscription quota", kPreferencesGrokSubscriptionCheckboxId);
         cursorSubscriptionCheckbox =
             makeSubscriptionCheckbox(L"Track Cursor subscription quota", kPreferencesCursorSubscriptionCheckboxId);
 
-        kimiCodeGroup = CreateWindowExW(
-            0, L"BUTTON", L"Kimi Code Local Tracking",
-            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 10, 10, 484, 170,
-            hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        kimiCodeGroup = CreateWindowExW(0, L"BUTTON", L"Kimi Code", WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 10, 10, 484,
+                                        170, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         kimiCodeInfo = CreateWindowExW(
             0,
             L"STATIC",
@@ -5024,7 +4955,7 @@ public:
         }
     }
 
-    void openPreferencesWindow() {
+    void openPreferencesWindow(int page = -1) {
         HWND existing = nullptr;
         HWND owner = nullptr;
         std::function<void()> onOpened;
@@ -5035,6 +4966,18 @@ public:
             onOpened = preferencesOpenedCallback;
         }
 
+        if (page >= 0) {
+            if (existing)
+                commitScheduledExportSettingsFromControls();
+            selectedPreferencesTab = page;
+            if (existing) {
+                TabCtrl_SetCurSel(preferencesTab, page);
+                setPreferencesScrollPosition(0);
+                layoutPreferencesControls(existing);
+                syncPreferencesWindowState();
+                SetFocus(preferencesTab);
+            }
+        }
         if (existing != nullptr) {
             ShowWindow(existing, SW_SHOW);
             SetForegroundWindow(existing);
@@ -5549,8 +5492,6 @@ public:
                 miniMaxSaveButton = nullptr;
                 miniMaxValidateButton = nullptr;
                 miniMaxFeedbackLabel = nullptr;
-                futureProviderGroup = nullptr;
-                futureProviderInfo = nullptr;
                 externalSubscriptionsGroup = nullptr;
                 externalSubscriptionsInfo = nullptr;
                 grokSubscriptionCheckbox = nullptr;
@@ -5789,13 +5730,11 @@ public:
         case WM_CREATE:
             window = hwnd;
             fitInitialDashboardBounds(hwnd);
-            nextDashboardChartRefreshTick = GetTickCount64() + kDashboardChartRefreshIntervalMs;
             ensureFonts();
             desktopTheme.refresh();
             createMainMenuBar(hwnd);
             createMainControls(hwnd);
             syncViewModelToControls();
-            SetTimer(hwnd, kDashboardChartRefreshTimerId, kDashboardChartCountdownTimerMs, nullptr);
             return 0;
         case WM_GETMINMAXINFO: {
             auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
@@ -5851,6 +5790,18 @@ public:
             layoutMainControls();
             return 0;
         case WM_COMMAND:
+            if (LOWORD(wParam) >= kSetupActionId && LOWORD(wParam) < kSetupActionId + setupActions.size()) {
+                const auto& action = setupActions[LOWORD(wParam) - kSetupActionId];
+                if (HIWORD(wParam) == BN_SETFOCUS)
+                    revealOverviewControl(action.button);
+                if (HIWORD(wParam) == BN_CLICKED && overviewLayout.setup) {
+                    if (action.preferencesTab)
+                        openPreferencesWindow(action.preferencesTab);
+                    else
+                        notifyOpenAIImportRequested();
+                }
+                return 0;
+            }
             switch (LOWORD(wParam)) {
             case kMenuFileSettingsId:
                 openPreferencesWindow();
@@ -5897,25 +5848,13 @@ public:
         case WM_TIMER:
             if (wParam == kDashboardChartRefreshTimerId) {
                 std::function<void()> callback;
-                bool shouldRefresh = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
-                    callback = periodicRefreshCallback;
-                    shouldRefresh = visible && !shutdownRequested;
+                    if (visible && !shutdownRequested)
+                        callback = periodicRefreshCallback;
                 }
-                const ULONGLONG nowTick = GetTickCount64();
-                if (nextDashboardChartRefreshTick == 0) {
-                    nextDashboardChartRefreshTick = nowTick + kDashboardChartRefreshIntervalMs;
-                }
-                if (!shouldRefresh) {
-                    nextDashboardChartRefreshTick = nowTick + kDashboardChartRefreshIntervalMs;
-                } else if (nowTick >= nextDashboardChartRefreshTick) {
-                    nextDashboardChartRefreshTick = nowTick + kDashboardChartRefreshIntervalMs;
-                    if (callback) {
-                        callback();
-                    }
-                }
-                invalidateDashboardChartCanvases();
+                if (callback)
+                    callback();
                 return 0;
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -6075,9 +6014,12 @@ public:
                 std::lock_guard<std::mutex> lock(mutex);
                 visible = (wParam != FALSE);
             }
-            if (wParam == FALSE) {
-                dismissUsageTooltip();
-            }
+                if (wParam) {
+                    SetTimer(hwnd, kDashboardChartRefreshTimerId, kDashboardChartRefreshIntervalMs, nullptr);
+                } else {
+                    KillTimer(hwnd, kDashboardChartRefreshTimerId);
+                    dismissUsageTooltip();
+                }
             return 0;
         case WM_CLOSE:
             {
@@ -6397,26 +6339,27 @@ public:
             if (hdc != nullptr) {
                 RECT rect;
                 GetClientRect(hwnd, &rect);
-                DashboardViewModel vm;
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    vm = viewModel;
-                }
                 if (hwnd == openAiUsageChart || hwnd == hicapUsageChart) {
-                    const auto& chart =
-                        hwnd == openAiUsageChart ? vm.analysis.openAiCodexModelUsage : vm.analysis.hicapCodexModelUsage;
+                    AnalysisProviderModelUsageChart chart;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        chart = hwnd == openAiUsageChart ? viewModel.analysis.openAiCodexModelUsage
+                                                         : viewModel.analysis.hicapCodexModelUsage;
+                    }
                     const bool hovered = modelChartHoverWindow == hwnd;
-                    const auto cursor = hovered && chartCountdownHoverWindow != hwnd
-                                            ? std::optional<POINT>{modelChartHoverCursor}
-                                            : std::nullopt;
+                    const auto cursor = hovered ? std::optional<POINT>{modelChartHoverCursor} : std::nullopt;
                     const auto hit = drawModelUsageChart(hdc, rect, chart, cursor);
                     if (hovered) {
                         modelChartHoverHit = hit;
                     }
                 } else {
-                    drawCodexThroughputChart(hdc, rect, vm.analysis.codexHourlyHistory, codexChartHoverIndex);
+                    AnalysisCodexHourlyHistory history;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        history = viewModel.analysis.codexHourlyHistory;
+                    }
+                    drawCodexThroughputChart(hdc, rect, history, codexChartHoverIndex);
                 }
-                drawChartRefreshCountdown(hdc, rect, hwnd);
                 EndPaint(hwnd, &ps);
             }
             return 0;
@@ -6431,14 +6374,13 @@ public:
                     TrackMouseEvent(&tme);
                     codexChartTrackingMouse = true;
                 }
-                POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-                const bool countdownHovered = updateChartCountdownHover(hwnd, pt, rectFromHwnd(hwnd));
+                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 AnalysisCodexHourlyHistory hist;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     hist = viewModel.analysis.codexHourlyHistory;
                 }
-                int newHover = countdownHovered ? -1 : codexChartHitTest(pt, rectFromHwnd(hwnd), hist);
+                int newHover = codexChartHitTest(pt, rectFromHwnd(hwnd), hist);
                 if (newHover != codexChartHoverIndex) {
                     codexChartHoverIndex = newHover;
                     InvalidateRect(hwnd, nullptr, FALSE);
@@ -6457,7 +6399,6 @@ public:
                 }
                 const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 const RECT rect = rectFromHwnd(hwnd);
-                const bool countdownHovered = updateChartCountdownHover(hwnd, pt, rect);
                 AnalysisProviderModelUsageChart chart;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -6466,7 +6407,7 @@ public:
                         : viewModel.analysis.hicapCodexModelUsage;
                 }
                 ModelChartPointHit hit;
-                if (!countdownHovered && chart.hasData && PtInRect(&rect, pt)) {
+                if (chart.hasData && PtInRect(&rect, pt)) {
                     hit = modelChartHitTest(pt, modelChartPlot(rect, chart));
                 }
                 modelChartHoverCursor = pt;
@@ -6487,7 +6428,6 @@ public:
         case WM_MOUSELEAVE: {
             if (hwnd == codexThroughputChart) {
                 codexChartTrackingMouse = false;
-                clearChartCountdownHover(hwnd);
                 if (codexChartHoverIndex != -1) {
                     codexChartHoverIndex = -1;
                     InvalidateRect(hwnd, nullptr, FALSE);
@@ -6497,7 +6437,6 @@ public:
 
             if (hwnd == openAiUsageChart || hwnd == hicapUsageChart) {
                 modelChartTrackingMouse = false;
-                clearChartCountdownHover(hwnd);
                 if (modelChartHoverWindow == hwnd) {
                     modelChartHoverWindow = nullptr;
                     modelChartHoverHit = {};
@@ -6554,79 +6493,6 @@ public:
             }
         }
         return nearest;
-    }
-
-    int dashboardChartRefreshSecondsRemaining() const {
-        if (nextDashboardChartRefreshTick == 0) {
-            return static_cast<int>(kDashboardChartRefreshIntervalMs / 1000);
-        }
-
-        const ULONGLONG nowTick = GetTickCount64();
-        if (nowTick >= nextDashboardChartRefreshTick) {
-            return 0;
-        }
-
-        const ULONGLONG remainingMs = nextDashboardChartRefreshTick - nowTick;
-        return static_cast<int>((remainingMs + 999) / 1000);
-    }
-
-    RECT chartRefreshCountdownRect(const RECT& rect) const {
-        return RECT{std::max(rect.left + scaledPixels(8), rect.right - scaledPixels(50)), rect.top + scaledPixels(2),
-                    rect.right - scaledPixels(8), rect.top + scaledPixels(21)};
-    }
-
-    bool updateChartCountdownHover(HWND hwnd, POINT pt, const RECT& rect) {
-        RECT countdownRect = chartRefreshCountdownRect(rect);
-        const bool hovered = PtInRect(&countdownRect, pt) != 0;
-        HWND previous = chartCountdownHoverWindow;
-        HWND next = hovered ? hwnd : nullptr;
-        if (previous != next) {
-            chartCountdownHoverWindow = next;
-            if (previous != nullptr) {
-                InvalidateRect(previous, nullptr, FALSE);
-            }
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        return hovered;
-    }
-
-    void clearChartCountdownHover(HWND hwnd) {
-        if (chartCountdownHoverWindow == hwnd) {
-            chartCountdownHoverWindow = nullptr;
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-    }
-
-    void drawChartRefreshCountdown(HDC hdc, const RECT& rect, HWND hwnd) {
-        const int remainingSeconds = dashboardChartRefreshSecondsRemaining();
-        std::wostringstream label;
-        label << (remainingSeconds / 60)
-              << L":"
-              << std::setw(2)
-              << std::setfill(L'0')
-              << (remainingSeconds % 60);
-
-        const int saved = SaveDC(hdc);
-        SelectObject(hdc, dashboardBodyFont);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, dashboardColor(RGB(71, 88, 113), COLOR_WINDOWTEXT));
-
-        RECT textRect = chartRefreshCountdownRect(rect);
-        const std::wstring text = label.str();
-        DrawTextW(hdc, text.c_str(), -1, &textRect, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-
-        if (chartCountdownHoverWindow == hwnd) {
-            drawTooltipBox(
-                hdc,
-                L"Graph refresh timer\nInterval: 1 minute",
-                textRect.right,
-                textRect.bottom,
-                rect.left + 8,
-                rect.top + 3,
-                rect.right - 8,
-                rect.bottom - 8);
-        }
-        RestoreDC(hdc, saved);
     }
 
     void drawTooltipBox(
@@ -7494,6 +7360,13 @@ void DashboardPresenter::setOfflineDismissActionCallback(
     std::function<DashboardNoticeActionResult()> callback) {
     std::lock_guard<std::mutex> lock(pImpl->mutex);
     pImpl->offlineDismissActionCallback = std::move(callback);
+}
+
+void DashboardPresenter::requestSettings() {
+    std::lock_guard<std::mutex> lock(pImpl->mutex);
+    if (pImpl->window && !pImpl->viewModel.startupPending && !pImpl->shutdownRequested) {
+        PostMessageW(pImpl->window, WM_COMMAND, Impl::kMenuFileSettingsId, 0);
+    }
 }
 
 void DashboardPresenter::requestOfflineRetry() {

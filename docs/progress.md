@@ -4,6 +4,11 @@ Record completed work, the revision and evidence, and any remaining verification
 
 ## Handoffs
 
+- The dashboard now opens provider setup directly, hides empty charts and activity, and shows both reported Codex windows. Provider Details and History keep source labels. The visible dashboard refreshes once per minute. Rollout quota reads stream JSONL and skip model-specific limits. Refresh reuses the 30-minute total and skips unused provider breakdown queries. Cached readings keep their account identity. The tray restores its icon after Explorer restarts and routes Settings to the preferences window. [Issue #112](https://github.com/jatmn/JiStats/issues/112)
+- Synthetic Wine runs exercised first launch, settings navigation, Claude and Codex percentages, reset times, history and tray recovery. The two Kimi credential rotation tests encounter the same Windows permission failures on unchanged main under Wine. Native Windows CI, live account validation and Windows 11 desktop release checks remain separate.
+
+- The Claude integration accepts the two documented status line quota windows through an explicit command. The [allowlist](providers/local-redaction.md#claude-appendix) limits storage to percentages, reset times and capture time. Existing activity parsing keeps its separate input boundary.
+
 - WinHTTP now applies the configured timeout to name resolution, connection, sending, and receiving for GET and POST on the request handle. The delayed loopback regression checks that both methods report a timeout before the server starts its response. Portable CTest and all MinGW targets passed locally. Hosted Windows CI verifies native WinHTTP behavior. [Issue #75](https://github.com/jatmn/JiStats/issues/75)
 
 - The Claude upgrade now shares a single five-second lock-wait budget across SQLite and the outer checkpoint retry loop. The normal connection timeout is restored when the checkpoint finishes. A bundled-SQLite probe held a WAL reader open while two instances attempted the upgrade and reproduced the previous 9.2-second wait. [PR #62 review](https://github.com/jatmn/JiStats/pull/62#discussion_r4672838396)

@@ -324,7 +324,9 @@ std::optional<RefreshWatcherFileSample> sampleClaudeLocalArtifactForRefreshWatch
 
     std::error_code ec;
     std::optional<RefreshWatcherFileSample> latest;
-    considerRefreshWatcherFileSample(latest, std::filesystem::path(statsCachePath), ec);
+    const std::filesystem::path stats(statsCachePath);
+    considerRefreshWatcherFileSample(latest, stats, ec);
+    considerRefreshWatcherFileSample(latest, stats.parent_path() / ClaudeCodeAdapter::limitsFileName, ec);
     return latest;
 }
 
@@ -813,13 +815,6 @@ bool quotaUsageFingerprintMatches(const QuotaResponse& lhs, const QuotaResponse&
 void applyRuntimeStateToViewModel(DashboardViewModel& viewModel);
 ProviderState determineProviderState(const QuotaResponse& quota, std::time_t now);
 
-std::string formatCompactRequestCount(long long requestCount) {
-    if (requestCount > 99) {
-        return "99+";
-    }
-    return std::to_string(requestCount) + "x";
-}
-
 std::string formatCompactTokenCount(long long totalTokens) {
     if (totalTokens >= 1000000) {
         return std::to_string(totalTokens / 1000000) + "M";
@@ -847,23 +842,9 @@ struct QuantifiedUsageAggregate {
     }
 };
 
-struct QuantifiedProviderUsageAggregate {
-    std::string providerKey;
-    std::string providerDisplayName;
-    long long requestCount = 0;
-    long long totalTokens = 0;
-    long long totalCostMinorUnits = 0;
-    long long hotWindowRequests = 0;
-};
-
 struct PersistedMetricSnapshot {
     std::vector<DashboardSummaryItem> dashboardSummaries;
-    std::vector<TaskbarMetrics> taskbarMetrics;
     std::string trayTooltipSuffix;
-
-    bool hasUsageData() const {
-        return !dashboardSummaries.empty() || !taskbarMetrics.empty() || !trayTooltipSuffix.empty();
-    }
 };
 
 enum class PersistedMetricSnapshotMode {
@@ -1107,149 +1088,6 @@ QuantifiedUsageAggregate queryHybridUsageAggregate(
     return aggregate;
 }
 
-void accumulateRawProviderUsage(
-    StorageService& storage,
-    std::time_t from,
-    std::time_t to,
-    std::map<std::string, QuantifiedProviderUsageAggregate>& aggregates) {
-    if (!storage.isOpen() || from > to) {
-        return;
-    }
-
-    QueryResult result =
-        storage.execute("SELECT p.provider_key, p.display_name, COUNT(*), COALESCE(SUM(ue.total_tokens), 0), "
-                        "COALESCE(SUM(ue.cost_minor_units), 0) "
-                        "FROM usage_events ue "
-                        "JOIN providers p ON p.id = ue.provider_id "
-                        "WHERE ue.event_time_utc >= ? AND ue.event_time_utc <= ? "
-                        "AND ue.source_type NOT IN ('codex_local_rollout', 'codex_local_sqlite') "
-                        "GROUP BY p.provider_key, p.display_name;",
-                        {formatTimeUtcIso(from), formatTimeUtcIso(to)});
-    if (!result.success()) {
-        return;
-    }
-
-    for (size_t row = 0; row < result.rowCount(); ++row) {
-        const std::string providerKey = result.getString(row, 0);
-        auto& aggregate = aggregates[providerKey];
-        aggregate.providerKey = providerKey;
-        aggregate.providerDisplayName = result.getString(row, 1);
-        aggregate.requestCount += result.getInt64(row, 2);
-        aggregate.totalTokens += result.getInt64(row, 3);
-        aggregate.totalCostMinorUnits += result.getInt64(row, 4);
-    }
-}
-
-void accumulateHourlyRollupProviderUsage(
-    StorageService& storage,
-    std::time_t fromHourStart,
-    std::time_t toHourStart,
-    std::map<std::string, QuantifiedProviderUsageAggregate>& aggregates) {
-    if (!storage.isOpen() || fromHourStart > toHourStart) {
-        return;
-    }
-
-    QueryResult result = storage.execute(
-        "SELECT p.provider_key, p.display_name, COALESCE(SUM(r.request_count), 0), "
-        "COALESCE(SUM(r.total_tokens), 0), COALESCE(SUM(r.total_cost_minor_units), 0) "
-        "FROM usage_rollups_hourly r "
-        "JOIN providers p ON p.id = r.provider_id "
-        "WHERE r.rollup_period_start_utc >= ? AND r.rollup_period_start_utc <= ? "
-        "GROUP BY p.provider_key, p.display_name;",
-        {formatTimeUtcIso(fromHourStart), formatTimeUtcIso(toHourStart)});
-    if (!result.success()) {
-        return;
-    }
-
-    for (size_t row = 0; row < result.rowCount(); ++row) {
-        const std::string providerKey = result.getString(row, 0);
-        auto& aggregate = aggregates[providerKey];
-        aggregate.providerKey = providerKey;
-        aggregate.providerDisplayName = result.getString(row, 1);
-        aggregate.requestCount += result.getInt64(row, 2);
-        aggregate.totalTokens += result.getInt64(row, 3);
-        aggregate.totalCostMinorUnits += result.getInt64(row, 4);
-    }
-}
-
-void accumulateRawProviderUsageForMissingHourlyRollups(
-    StorageService& storage,
-    std::time_t fromHourStart,
-    std::time_t toHourEnd,
-    std::map<std::string, QuantifiedProviderUsageAggregate>& aggregates) {
-    if (!storage.isOpen() || fromHourStart > toHourEnd) {
-        return;
-    }
-
-    QueryResult result =
-        storage.execute("SELECT p.provider_key, p.display_name, COUNT(*), COALESCE(SUM(ue.total_tokens), 0), "
-                        "COALESCE(SUM(ue.cost_minor_units), 0) "
-                        "FROM usage_events ue "
-                        "JOIN providers p ON p.id = ue.provider_id "
-                        "WHERE ue.event_time_utc >= ? AND ue.event_time_utc <= ? "
-                        "AND ue.source_type NOT IN ('codex_local_rollout', 'codex_local_sqlite') "
-                        "AND NOT EXISTS ("
-                        "    SELECT 1 FROM usage_rollups_hourly r "
-                        "    WHERE r.provider_id = ue.provider_id "
-                        "      AND r.account_id = ue.account_id "
-                        "      AND r.model_key = COALESCE(ue.model_key, '') "
-                        "      AND r.rollup_period_start_utc = substr(ue.event_time_utc, 1, 13) || ':00:00Z'"
-                        ") "
-                        "GROUP BY p.provider_key, p.display_name;",
-                        {formatTimeUtcIso(fromHourStart), formatTimeUtcIso(toHourEnd)});
-    if (!result.success()) {
-        return;
-    }
-
-    for (size_t row = 0; row < result.rowCount(); ++row) {
-        const std::string providerKey = result.getString(row, 0);
-        auto& aggregate = aggregates[providerKey];
-        aggregate.providerKey = providerKey;
-        aggregate.providerDisplayName = result.getString(row, 1);
-        aggregate.requestCount += result.getInt64(row, 2);
-        aggregate.totalTokens += result.getInt64(row, 3);
-        aggregate.totalCostMinorUnits += result.getInt64(row, 4);
-    }
-}
-
-std::vector<QuantifiedProviderUsageAggregate> queryHybridProviderUsage(
-    StorageService& storage,
-    std::time_t from,
-    std::time_t to) {
-    std::map<std::string, QuantifiedProviderUsageAggregate> aggregates;
-    if (!storage.isOpen() || from > to) {
-        return {};
-    }
-
-    const auto fullHours = fullyCoveredHourlyRange(from, to);
-    if (!fullHours.has_value()) {
-        accumulateRawProviderUsage(storage, from, to, aggregates);
-    } else {
-        if (from < fullHours->first) {
-            accumulateRawProviderUsage(storage, from, fullHours->first - 1, aggregates);
-        }
-
-        accumulateHourlyRollupProviderUsage(storage, fullHours->first, fullHours->second, aggregates);
-        accumulateRawProviderUsageForMissingHourlyRollups(
-            storage,
-            fullHours->first,
-            fullHours->second + 3599,
-            aggregates);
-
-        const std::time_t trailingStart = fullHours->second + 3600;
-        if (trailingStart <= to) {
-            accumulateRawProviderUsage(storage, trailingStart, to, aggregates);
-        }
-    }
-
-    std::vector<QuantifiedProviderUsageAggregate> results;
-    results.reserve(aggregates.size());
-    for (auto& entry : aggregates) {
-        results.push_back(std::move(entry.second));
-    }
-    return results;
-}
-
 std::string buildQuantifiedUsageDetail(
     long long requestCount,
     long long totalTokens,
@@ -1290,6 +1128,8 @@ std::string reportSourceLabelForSurface(const std::string& providerSurface) {
     if (providerSurface == "minimax_subscription_token_plan") {
         return "MiniMax Token Plan";
     }
+    if (providerSurface == ClaudeCodeAdapter::subscriptionSurface)
+        return "Claude Code status line";
     if (providerSurface == "claude_code_local_stats") {
         return "Claude Local";
     }
@@ -2139,7 +1979,8 @@ PersistedMetricSnapshot buildRollupBackedMetricSnapshot(
             : std::max<std::time_t>(0, now - window.windowSeconds);
         WindowUsageSummary summary;
         summary.label = window.label;
-        summary.aggregate = queryHybridUsageAggregate(storage, windowStart, now);
+        summary.aggregate =
+            windowStart == thirtyMinuteStart ? lastThirtyMinutes : queryHybridUsageAggregate(storage, windowStart, now);
         maxRequestCount = std::max(maxRequestCount, summary.aggregate.requestCount);
         windowUsage.push_back(std::move(summary));
     }
@@ -2165,53 +2006,6 @@ PersistedMetricSnapshot buildRollupBackedMetricSnapshot(
         }
     }
 
-    const std::time_t fiveMinuteStart = std::max<std::time_t>(0, now - (5 * 60));
-    std::vector<QuantifiedProviderUsageAggregate> providerUsage =
-        queryHybridProviderUsage(storage, thirtyMinuteStart, now);
-    if (!providerUsage.empty()) {
-        const auto hotUsage = queryHybridProviderUsage(storage, fiveMinuteStart, now);
-        std::map<std::string, long long> hotWindowRequests;
-        for (const auto& hot : hotUsage) {
-            hotWindowRequests[hot.providerKey] += hot.requestCount;
-        }
-
-        for (auto& aggregate : providerUsage) {
-            aggregate.hotWindowRequests = hotWindowRequests[aggregate.providerKey];
-        }
-
-        std::sort(
-            providerUsage.begin(),
-            providerUsage.end(),
-            [](const QuantifiedProviderUsageAggregate& left,
-               const QuantifiedProviderUsageAggregate& right) {
-                if (left.requestCount != right.requestCount) {
-                    return left.requestCount > right.requestCount;
-                }
-                if (left.totalTokens != right.totalTokens) {
-                    return left.totalTokens > right.totalTokens;
-                }
-                return left.providerDisplayName < right.providerDisplayName;
-            });
-
-        constexpr size_t kMaxTaskbarProviders = 2;
-        const size_t providerCount = std::min(providerUsage.size(), kMaxTaskbarProviders);
-        snapshot.taskbarMetrics.reserve(providerCount);
-        for (size_t index = 0; index < providerCount; ++index) {
-            const auto& aggregate = providerUsage[index];
-            TaskbarMetrics metric;
-            metric.providerKey = aggregate.providerKey;
-            metric.providerDisplayName = aggregate.providerDisplayName;
-            metric.kind = TaskbarMetricKind::PersistedActivity;
-            metric.used = aggregate.requestCount;
-            metric.lastUpdated = now;
-            metric.summaryLabel = metric.providerDisplayName + " 30m";
-            metric.primaryMetric = formatCompactRequestCount(aggregate.requestCount);
-            metric.secondaryMetric = formatCompactTokenCount(aggregate.totalTokens) + " tok";
-            metric.statusIcon = aggregate.hotWindowRequests > 0 ? "+" : "~";
-            snapshot.taskbarMetrics.push_back(std::move(metric));
-        }
-    }
-
     return snapshot;
 }
 
@@ -2231,6 +2025,7 @@ std::vector<DashboardSummaryItem> buildPersistedActivityDashboardSummaries(
         {"Today", 0, true}
     };
 
+    bool hasSessions = false;
     summaries.reserve(sizeof(windows) / sizeof(windows[0]));
     for (const auto& window : windows) {
         const std::time_t windowStart = window.useUtcDayStart
@@ -2279,12 +2074,15 @@ std::vector<DashboardSummaryItem> buildPersistedActivityDashboardSummaries(
 
         DashboardSummaryItem summary;
         summary.label = window.label;
+        hasSessions = hasSessions || sessionCount > 0;
         summary.detail = buildDashboardActivityDetail(sessionCount, activeSeconds, providerCount);
         summary.percentage = computeWindowOccupancyPercentage(activeSeconds, windowSpanSeconds);
         summary.badge = "Local";
         summaries.push_back(summary);
     }
 
+    if (!hasSessions)
+        summaries.clear();
     return summaries;
 }
 
@@ -2475,6 +2273,8 @@ std::string normalizeMiniMaxPlanLabel(const std::string& planKeyOrLabel) {
 }
 
 std::string normalizeClaudePlanLabel(const std::string& planKeyOrLabel) {
+    if (planKeyOrLabel == ClaudeCodeAdapter::subscriptionSurface)
+        return "Subscription";
     if (planKeyOrLabel.empty() ||
         planKeyOrLabel == "claude_code_local_stats" ||
         planKeyOrLabel == "Claude Code Local" ||
@@ -2518,7 +2318,7 @@ std::string quotaPlanLabelForProvider(
             return normalizeMiniMaxPlanLabel(providerSurface);
         }
         if (!persistedPlanKey.empty()) {
-            return normalizeMiniMaxPlanLabel(persistedPlanKey);
+            return normalizeMiniMaxPlanLabel(persistedPlanKey.substr(0, persistedPlanKey.find(':')));
         }
         if (!persistedPlanLabel.empty()) {
             return normalizeMiniMaxPlanLabel(persistedPlanLabel);
@@ -2529,7 +2329,7 @@ std::string quotaPlanLabelForProvider(
             return normalizeKimiPlanLabel(providerSurface);
         }
         if (!persistedPlanKey.empty()) {
-            return normalizeKimiPlanLabel(persistedPlanKey);
+            return normalizeKimiPlanLabel(persistedPlanKey.substr(0, persistedPlanKey.find(':')));
         }
         if (!persistedPlanLabel.empty()) {
             return normalizeKimiPlanLabel(persistedPlanLabel);
@@ -2573,10 +2373,13 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
 
     QueryResult result = storage.execute(
         "WITH latest_provider_snapshots AS ("
-        "    SELECT provider_id, MAX(snapshot_time_utc) AS latest_snapshot_time, "
+        "    SELECT provider_id, account_id, MAX(snapshot_time_utc) AS latest_snapshot_time, "
         "           MAX(snapshot_time_utc) FILTER (WHERE basis_summary = ?1) AS latest_claude_source_time "
         "    FROM quota_snapshots "
-        "    GROUP BY provider_id"
+        // Status line observations are profile-local. Read the current file before showing a balance.
+        "    WHERE quota_snapshots.plan_id IS NULL OR quota_snapshots.plan_id NOT IN "
+        "        (SELECT id FROM plans WHERE plan_key GLOB 'claude_subscription_statusline:*') "
+        "    GROUP BY provider_id, account_id"
         ") "
         "SELECT p.provider_key, "
         "       p.display_name, "
@@ -2591,14 +2394,15 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
         "           CASE WHEN qs.limit_value IS NOT NULL THEN qs.limit_value - qs.used_value ELSE 0 END), "
         "       qs.confidence_tier, qs.window_end_utc, qs.window_start_utc, qs.account_id, "
         "       p.provider_key = 'openai' AND (pl.plan_key = 'openai_subscription_codex_local' "
-        "           OR pl.plan_key GLOB 'openai_subscription_codex_local:*') AS codex_sample "
+        "           OR pl.plan_key GLOB 'openai_subscription_codex_local:*') AS codex_sample, a.account_key "
         "FROM latest_provider_snapshots latest "
         "JOIN quota_snapshots qs "
-        "  ON qs.provider_id = latest.provider_id "
+        "  ON qs.provider_id = latest.provider_id AND qs.account_id = latest.account_id "
         " AND qs.snapshot_time_utc = COALESCE(latest.latest_claude_source_time, latest.latest_snapshot_time) "
         "JOIN providers p ON p.id = qs.provider_id "
+        "JOIN accounts a ON a.id = qs.account_id AND a.provider_id = p.id "
         "LEFT JOIN plans pl ON pl.id = qs.plan_id "
-        "WHERE p.enabled = 1 "
+        "WHERE p.enabled = 1 AND COALESCE(pl.plan_key, '') NOT GLOB 'claude_subscription_statusline:*' "
         "AND (latest.latest_claude_source_time IS NULL OR qs.basis_summary = ?1) "
         "AND (p.provider_key <> 'claude_code' OR qs.id = ("
         "    SELECT MAX(other.id) FROM quota_snapshots other "
@@ -2607,7 +2411,7 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
         "    AND other.snapshot_time_utc = qs.snapshot_time_utc "
         "    AND (latest.latest_claude_source_time IS NULL OR other.basis_summary = ?1)"
         ")) "
-        "ORDER BY p.display_name ASC, COALESCE(pl.display_name, '') ASC, "
+        "ORDER BY p.display_name ASC, qs.snapshot_time_utc DESC, COALESCE(pl.display_name, '') ASC, "
         "         CASE WHEN codex_sample THEN qs.snapshot_subsecond_ns END DESC, "
         "         CASE WHEN codex_sample THEN -qs.id ELSE qs.id END;",
         {kClaudeSourceDaySnapshotBasis});
@@ -2672,17 +2476,16 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
         const std::time_t snapshotTime = parseRuntimeTimestamp(snapshotTimeLabel);
         freshestSnapshotTime = std::max(freshestSnapshotTime, snapshotTime);
 
-        auto providerIt = std::find_if(
-            viewModel.providers.begin(),
-            viewModel.providers.end(),
-            [&providerKey](const ProviderStatus& provider) {
-                return provider.providerKey == providerKey;
+        const auto accountKey = result.getString(row, 14);
+        auto providerIt =
+            std::find_if(viewModel.providers.begin(), viewModel.providers.end(), [&](const ProviderStatus& provider) {
+                return provider.providerKey == providerKey && provider.accountId == accountKey;
             });
         if (providerIt == viewModel.providers.end()) {
             ProviderStatus provider;
             provider.providerKey = providerKey;
             provider.displayName = providerDisplayName;
-            provider.accountId = providerKey + ".runtime_status";
+            provider.accountId = accountKey;
             provider.isEnabled = true;
             provider.lastSyncTime = snapshotTimeLabel;
 
@@ -2704,8 +2507,10 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
                                     result.getString(row, 5), used, limit, result.getString(row, 9), remaining);
         if (isCodexSample) {
             quota.providerSurface = "openai_subscription_codex_local";
+            quota.windowStart = parseRuntimeTimestamp(result.getString(row, 11));
             quota.windowResetAt = codexResetAt;
-        } else if (providerKey == "grok" || providerKey == "cursor") {
+        } else if (providerKey == "grok" || providerKey == "cursor" ||
+                   (providerKey == "kimi" && planKey.substr(0, planKey.find(':')) == "kimi_subscription_api")) {
             quota.providerSurface = providerKey + "_subscription_api";
             const auto resetTime = parseRuntimeTimestamp(result.getString(row, 10));
             quota.windowResetAt = resetTime > snapshotTime ? resetTime : 0;
@@ -2879,7 +2684,8 @@ bool isSubscriptionQuotaReading(const ProviderStatus& provider, const QuotaInfo&
 
     if (surface == "openai_subscription_codex_local" || surface == "minimax_subscription_coding_plan" ||
         surface == "minimax_subscription_token_plan" || surface == "kimi_subscription_api" ||
-        surface == "grok_subscription_api" || surface == "cursor_subscription_api") {
+        surface == ClaudeCodeAdapter::subscriptionSurface || surface == "grok_subscription_api" ||
+        surface == "cursor_subscription_api") {
         return true;
     }
 
@@ -3087,7 +2893,7 @@ std::vector<TaskbarMetrics> buildSubscriptionQuotaTaskbarMetricsFromViewModel(
 
         const std::time_t lastUpdated = parseRuntimeTimestamp(provider.lastSyncTime);
         const auto* secondaryQuota = static_cast<const QuotaInfo*>(nullptr);
-        if (provider.providerKey == "openai") {
+        if (provider.providerKey == "openai" || provider.providerKey == "kimi") {
             secondaryQuota = findWeeklyQuotaRow(provider, primaryQuota);
             if (secondaryQuota != nullptr && !isSubscriptionQuotaReading(provider, *secondaryQuota)) {
                 secondaryQuota = nullptr;
@@ -3904,17 +3710,20 @@ DashboardViewModel buildDashboardViewModelFromResolvedProviderData(
                     normalizedValues.limit,
                     quotaConfidenceTierForResponse(status.providerKey, quota),
                     normalizedValues.remaining);
+                quotaInfo.windowStart = quota.windowStart;
                 quotaInfo.windowResetAt = quota.windowEnd;
                 if (quota.secondaryLimit > 0) {
                     quotaInfo.secondaryWindowType = quota.secondaryWindowType;
                     quotaInfo.secondaryRemainingPercentage =
                         computeRemainingPercentage(quota.secondaryRemaining, quota.secondaryLimit);
+                    quotaInfo.secondaryWindowStart = quota.secondaryWindowStart;
                     quotaInfo.secondaryWindowResetAt = quota.secondaryWindowEnd;
                 }
                 quotaInfo.providerSurface = quota.providerSurface;
                 status.quotas.push_back(quotaInfo);
 
-                if ((status.providerKey == "kimi" && quota.secondaryWindowType == "weekly") ||
+                if ((quota.providerSurface == ClaudeCodeAdapter::subscriptionSurface && quota.secondaryLimit > 0) ||
+                    (status.providerKey == "kimi" && quota.secondaryWindowType == "weekly") ||
                     (status.providerKey == "cursor" && quota.secondaryLimit > 0)) {
                     QuotaInfo secondaryQuota = makeQuota(
                         quotaPlanLabelForResponse(status.providerKey, quota), quota.secondaryWindowType,
@@ -4168,9 +3977,9 @@ public:
         return snapshot;
     }
 
-    PersistedMetricSnapshot copyPersistedMetricSnapshot() {
+    std::string trayUsageSuffix() {
         std::lock_guard<std::mutex> lock(persistedMetricMutex);
-        return latestPersistedMetricSnapshot;
+        return latestPersistedMetricSnapshot.trayTooltipSuffix;
     }
 
     void markPersistedMetricSnapshotDirty(bool notifyWatcher = true) {
@@ -4555,7 +4364,8 @@ public:
             QuotaSnapshotKind snapshotKind = QuotaSnapshotKind::Count;
             if (providerKey == "openai" && quota.providerSurface == "openai_subscription_codex_local") {
                 snapshotKind = QuotaSnapshotKind::CodexPercentage;
-            } else if (providerKey == "grok" || providerKey == "cursor") {
+            } else if (providerKey == "grok" || providerKey == "cursor" ||
+                       quota.providerSurface == ClaudeCodeAdapter::subscriptionSurface) {
                 snapshotKind = QuotaSnapshotKind::Percentage;
             } else if (providerKey == "claude_code" &&
                        quota.providerSurface == ClaudeCodeLocalParser::kProviderSurface) {
@@ -4871,9 +4681,8 @@ public:
 
         if (claudeProvider) {
             claudeCodeDetected = claudeProvider->validateCredentials();
-            claudeCodeDetectionMessage = claudeCodeDetected
-                                             ? "Detected Claude Code stats cache"
-                                             : "Not detected. Install Claude Code to enable local tracking.";
+            claudeCodeDetectionMessage =
+                claudeCodeDetected ? "Local activity cache found." : "No local activity cache found.";
         }
 
         kimiCodeDetected = KimiAdapter::hasLocalInstallation();
@@ -6474,14 +6283,8 @@ public:
     }
 
     void syncTrayRuntimeIndicator(const DashboardViewModel& viewModel) {
-        const PersistedMetricSnapshot snapshot = copyPersistedMetricSnapshot();
-        if (trayController.isAvailable()) {
-            std::string tooltip = buildTrayTooltip(viewModel);
-            if (!snapshot.trayTooltipSuffix.empty()) {
-                tooltip += snapshot.trayTooltipSuffix;
-            }
-            trayController.setState(trayStatusForRuntimeState(viewModel), tooltip);
-        }
+        // Keep the next registration current even while Explorer is restarting.
+        trayController.setState(trayStatusForRuntimeState(viewModel), buildTrayTooltip(viewModel) + trayUsageSuffix());
     }
 
     void updateOfflineNotice(const DashboardViewModel& viewModel, std::time_t now) {
@@ -7868,14 +7671,18 @@ bool AppController::init(bool launchInBackground) {
                     }
                 };
                 pImpl->trayController.setOnShowDashboardCallback(showDashboard);
-                pImpl->trayController.setOnPreferencesCallback(showDashboard);
+                const auto showSettings = [this]() {
+                    pImpl->dashboardPresenter.setVisible(true);
+                    pImpl->dashboardPresenter.requestSettings();
+                };
+                pImpl->trayController.setOnPreferencesCallback(showSettings);
                 pImpl->trayController.setOnRetryNowCallback(
                     [this]() { pImpl->dashboardPresenter.requestOfflineRetry(); });
                 pImpl->trayController.setOnDismissOfflineNoticeCallback(
                     [this]() { pImpl->dashboardPresenter.requestOfflineDismiss(); });
                 pImpl->trayController.setOnExitCallback([this]() { requestShutdown(); });
                 pImpl->taskbarPresenter.setOnShowDashboardCallback(showDashboard);
-                pImpl->taskbarPresenter.setOnPreferencesCallback(showDashboard);
+                pImpl->taskbarPresenter.setOnPreferencesCallback(showSettings);
                 pImpl->taskbarPresenter.setOnRetryNowCallback(
                     [this]() { pImpl->dashboardPresenter.requestOfflineRetry(); });
                 pImpl->taskbarPresenter.setOnDismissOfflineNoticeCallback(

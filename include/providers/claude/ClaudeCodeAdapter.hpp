@@ -11,6 +11,11 @@ public:
     ClaudeCodeAdapter();
     ~ClaudeCodeAdapter() override;
 
+    // Accept a Claude Code status line on stdin without starting the dashboard.
+    static std::string captureStatusLine(const std::string& input);
+    static constexpr const char* limitsFileName = "jistats-limits.json";
+    static constexpr const char* subscriptionSurface = "claude_subscription_statusline";
+
     // IProviderAdapter implementation
     UsageResponse fetchUsage(std::time_t from, std::time_t to) override;
     QuotaResponse fetchQuota() override;

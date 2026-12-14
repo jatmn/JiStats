@@ -115,6 +115,8 @@ These categories are denied by default for both providers:
 
 ### Approved Inputs
 
+- Explicit `--claude-statusline` input from [Claude Code](https://code.claude.com/docs/en/statusline), up to 64 KiB. Read only `rate_limits.five_hour` and `rate_limits.seven_day`, and only numeric `used_percentage` and `resets_at` in each. Discard the input without logging it. Never follow the transcript path.
+- `~/.claude/jistats-limits.json` in the selected Claude config directory. Retain only those two windows and the observation time. Neither account identity nor billing mode can be inferred. Tests use synthetic counters and reset times.
 - `~/.claude/stats-cache.json`
   - approved fields: aggregate daily activity, aggregate model token usage, total sessions/messages, session-duration summaries, hour-count summaries
 - `~/.claude/settings.json`
