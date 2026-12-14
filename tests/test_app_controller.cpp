@@ -4646,6 +4646,77 @@ TEST_CASE("Codex startup keeps matching windows in separate accounts and retains
     app.shutdown();
 }
 
+TEST_CASE("Startup and partial refresh keep only compatible subscription windows", "[app][quota_history][staggered]") {
+    requireSqlite();
+    const bool cursor = GENERATE(false, true);
+    const std::string scenario = GENERATE("open", "expired", "replaced");
+    CAPTURE(cursor, scenario);
+    const std::string provider = cursor ? "cursor" : "kimi";
+    const std::string surface = provider + "_subscription_api";
+    const std::string primary = cursor ? (scenario == "replaced" ? "monthly" : "auto") : "interval";
+    const std::string other = cursor ? "api" : "weekly";
+    const auto now = std::time(nullptr);
+    const auto reset = now + 7200;
+    const auto previous = now - 600;
+    TempTestDatabase db;
+    seedPersistedQuotaSnapshot(db.path(), provider, provider + ".runtime_status", provider, surface + ":" + primary,
+                               "Subscription", primary, now - 60, 20, 100, 80);
+    {
+        StorageService storage;
+        REQUIRE(storage.init(db.path()));
+        REQUIRE(SettingsService(storage).setBool(
+            cursor ? "runtime.cursor_subscription_tracking_enabled" : "runtime.kimi_code_enabled", true));
+        REQUIRE(storage.execute("UPDATE quota_snapshots SET window_end_utc=?", {toUtcIso(reset)}).success());
+        REQUIRE(storage
+                    .execute("INSERT INTO plans(account_id,plan_key,plan_type,display_name,quota_window,limit_value) "
+                             "SELECT account_id,?,'subscription','Subscription',?,100 FROM plans WHERE plan_key=?",
+                             {surface + ":" + other, other, surface + ":" + primary})
+                    .success());
+        const auto addOther = [&](std::time_t capture, std::time_t end) {
+            REQUIRE(
+                storage
+                    .execute("INSERT INTO quota_snapshots(provider_id,account_id,plan_id,snapshot_time_utc,"
+                             "window_start_utc,window_end_utc,used_value,limit_value,remaining_value,confidence_tier) "
+                             "SELECT a.provider_id,a.id,p.id,?,?,?,65,100,35,'high' FROM plans p "
+                             "JOIN accounts a ON a.id=p.account_id WHERE p.plan_key=?",
+                             {toUtcIso(capture), toUtcIso(now - 3600), toUtcIso(end), surface + ":" + other})
+                    .success());
+        };
+        addOther(previous, scenario == "expired" ? now - 1 : reset);
+        if (scenario == "replaced" && !cursor)
+            addOther(now - 120, now - 1);
+    }
+    auto response = makeQuotaResponse(now, 25, 100, primary, surface);
+    response.windowEnd = reset;
+    std::promise<void> release;
+    auto adapter =
+        std::make_shared<ControlledQuotaProviderAdapter>(provider, provider, response, release.get_future().share());
+    auto manager = std::make_shared<ProviderManager>();
+    manager->addProvider(adapter);
+    AppController app;
+    app.setHeadlessForTesting(true);
+    app.setDatabasePathForTesting(db.path());
+    app.setProviderManagerForTesting(manager);
+    REQUIRE(app.init());
+    const auto startup = app.getDashboardViewModelForTesting();
+    release.set_value();
+    app.refreshRuntimeForTesting();
+    const auto live = app.getDashboardViewModelForTesting();
+    for (auto* model : {&startup, &live}) {
+        const auto* status = findProviderStatus(*model, provider);
+        REQUIRE(status);
+        CHECK(status->quotas.size() == (scenario == "open" ? 2 : 1));
+        REQUIRE_FALSE(status->quotas.empty());
+        CHECK(status->quotas.front().remaining == (model == &startup ? 80 : 75));
+        if (status->quotas.size() == 2) {
+            CHECK(status->quotas.back().windowType == other);
+            CHECK(status->quotas.back().remaining == 35);
+            CHECK(parseRuntimeTimestamp(status->quotas.back().observationTime) == previous);
+        }
+    }
+    app.shutdown();
+}
+
 TEST_CASE("AppController keeps Cursor Auto ahead of API in cached quota", "[app][runtime][quota_history]") {
     requireSqlite();
     TempTestDatabase dbPath;
@@ -5037,12 +5108,64 @@ TEST_CASE("AppController surfaces Kimi provider-exact quota windows as remaining
     CHECK(interval.getInt64(0, 1) == 36);
 }
 
+TEST_CASE("Codex startup restores only the configured source even when a different source is newer",
+          "[app][codex][quota_windows]") {
+    requireSqlite();
+    TempTestDatabase db;
+    const bool direct = GENERATE(false, true);
+    const bool sameSecond = GENERATE(false, true);
+    const std::string local = "openai_subscription_codex_local";
+    const std::string account = "openai_subscription_codex_account";
+    const auto& active = direct ? account : local;
+    const auto& inactive = direct ? local : account;
+    const auto now = std::time(nullptr);
+    seedPersistedQuotaSnapshot(db.path(), "openai", "openai.runtime_status", "Codex", active + ":interval", "Codex",
+                               "interval", now - 60, 30, 100, 70);
+    {
+        StorageService storage;
+        REQUIRE(storage.init(db.path()));
+        REQUIRE(SettingsService(storage).setBool("runtime.openai_subscription_tracking_enabled", true));
+        REQUIRE(storage
+                    .execute("INSERT INTO plans(account_id,plan_key,plan_type,display_name,quota_window,limit_value) "
+                             "SELECT id,?,'subscription','Codex','weekly',100 FROM accounts WHERE "
+                             "account_key='openai.runtime_status'",
+                             {inactive + ":weekly"})
+                    .success());
+        REQUIRE(storage
+                    .execute("INSERT INTO quota_snapshots(provider_id,account_id,plan_id,snapshot_time_utc,"
+                             "window_start_utc,window_end_utc,used_value,limit_value,remaining_value,confidence_tier) "
+                             "SELECT a.provider_id,a.id,p.id,?,?,?,65,100,35,'high' FROM plans p "
+                             "JOIN accounts a ON p.account_id=a.id WHERE p.plan_key=?",
+                             {toUtcIso(now - (sameSecond ? 60 : 30)), toUtcIso(now - 7200), toUtcIso(now + 3600),
+                              inactive + ":weekly"})
+                    .success());
+    }
+    AppController app;
+    std::promise<void> release;
+    const auto ready = release.get_future().share();
+    app.setBeforeRuntimePublicationForTesting([ready] { ready.wait(); });
+    app.setHeadlessForTesting(true);
+    app.setDatabasePathForTesting(db.path());
+    auto adapter = makeCurrentQuotaProvider("openai", "OpenAI", 45, 100, now, "interval", active);
+    adapter->setDirectQuotaApiConfigured(direct, "openai");
+    app.setProviderManagerForTesting(makeProviderManager({adapter}));
+    const auto initialized = app.init();
+    const auto cached = app.getDashboardViewModelForTesting();
+    release.set_value();
+    REQUIRE(initialized);
+    REQUIRE(cached.providers.size() == 1);
+    REQUIRE(cached.providers.front().quotas.size() == 1);
+    CHECK(cached.providers.front().quotas.front().providerSurface == active);
+    CHECK(cached.providers.front().quotas.front().remaining == 70);
+    app.shutdown();
+}
+
 TEST_CASE("Codex direct reads share the subscription budget and refresh once at a reset", "[app][codex][polling]") {
     requireSqlite();
     TempTestDatabase dbPath;
     seedStartupPreferences(dbPath.path(), false, false, true);
     const auto now = std::time(nullptr);
-    auto response = makeQuotaResponse(now, 12, 100, "interval", "openai_subscription_codex_local");
+    auto response = makeQuotaResponse(now, 12, 100, "interval", "openai_subscription_codex_account");
     response.windowEnd = now + 60;
     auto provider = makeQuotaProvider("openai", "OpenAI", response, now);
     provider->setDirectQuotaApiConfigured(true, "openai");
@@ -5065,6 +5188,15 @@ TEST_CASE("Codex direct reads share the subscription budget and refresh once at 
     app.refreshRuntimeForTesting();
     CHECK(provider->getQuotaFetchCount() == first + 1);
     app.shutdown();
+    StorageService storage;
+    REQUIRE(storage.init(dbPath.path()));
+    const auto rows = storage.execute("SELECT DISTINCT plan_key, basis_summary, quota_dimension FROM quota_snapshots q "
+                                      "JOIN plans p ON p.id = q.plan_id");
+    REQUIRE(rows.success());
+    REQUIRE(rows.rowCount() == 1);
+    CHECK(rows.getString(0, 0) == "openai_subscription_codex_account:interval");
+    CHECK(rows.getString(0, 1) == "Runtime quota snapshot captured from OpenAI Codex account");
+    CHECK(rows.getString(0, 2) == "percent");
 }
 
 TEST_CASE("AppController throttles direct quota APIs per API surface with adaptive polling windows", "[app][runtime][polling]") {

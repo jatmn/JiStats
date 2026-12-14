@@ -1074,6 +1074,9 @@ std::string reportSourceLabelForSurface(const std::string& providerSurface) {
     if (providerSurface == "openai_subscription_local") {
         return "OpenAI Local Observation";
     }
+    if (providerSurface == "openai_subscription_codex_account") {
+        return "OpenAI Codex account";
+    }
     if (providerSurface == "openai_subscription_codex_local") {
         return "OpenAI Codex-local";
     }
@@ -2324,14 +2327,30 @@ std::string quotaPlanLabelForProvider(
     return "API Usage";
 }
 
-std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnapshots(
-    std::time_t now,
-    StorageService& storage,
-    const DashboardPreferences& preferences) {
+bool compatibleSubscriptionWindows(const QuotaInfo& current, const QuotaInfo& saved) {
+    if (current.providerSurface != saved.providerSurface || current.windowType == saved.windowType)
+        return false;
+    const auto pair = [&](const char* first, const char* second) {
+        return (current.windowType == first && saved.windowType == second) ||
+               (current.windowType == second && saved.windowType == first);
+    };
+    if (current.providerSurface == "cursor_subscription_api") {
+        // Cursor may replace Auto/API with a single included-use total.
+        return pair("auto", "api") && current.windowResetAt == saved.windowResetAt;
+    }
+    return current.providerSurface == "kimi_subscription_api" && pair("interval", "weekly");
+}
+
+std::optional<DashboardViewModel>
+buildDashboardViewModelFromPersistedQuotaSnapshots(std::time_t now, StorageService& storage,
+                                                   const DashboardPreferences& preferences, bool directCodex) {
     if (!storage.isOpen()) {
         return std::nullopt;
     }
 
+    // Filter before ranking and after joining. Both sources can have
+    // observations at the same second for the same runtime account.
+    const std::string inactive = directCodex ? "openai_subscription_codex_local" : "openai_subscription_codex_account";
     QueryResult result = storage.execute(
         "WITH latest_provider_snapshots AS ("
         "    SELECT provider_id, account_id, MAX(snapshot_time_utc) AS latest_snapshot_time, "
@@ -2339,18 +2358,22 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
         "    FROM quota_snapshots "
         // Status line observations are profile-local. Read the current file before showing a balance.
         "    WHERE quota_snapshots.plan_id IS NULL OR quota_snapshots.plan_id NOT IN "
-        "        (SELECT id FROM plans WHERE plan_key GLOB 'claude_subscription_statusline:*') "
+        "        (SELECT id FROM plans WHERE plan_key GLOB 'claude_subscription_statusline:*' "
+        "         OR plan_key = ?3 OR plan_key GLOB ?4) "
         "    GROUP BY provider_id, account_id"
         "), requested AS ("
         "    SELECT latest.*, NULL AS older_plan FROM latest_provider_snapshots latest "
         "    UNION ALL "
-        // A partial Codex event does not supersede a different, still-open window.
+        // Partial samples do not supersede independent, still-open windows.
         // Select the newest observation first so an expired replacement cannot revive an older plan.
         "    SELECT q.provider_id, q.account_id, MAX(q.snapshot_time_utc), NULL, q.plan_id "
         "    FROM quota_snapshots q JOIN plans plan ON plan.id = q.plan_id "
         "    JOIN latest_provider_snapshots latest ON latest.provider_id = q.provider_id "
         "        AND latest.account_id = q.account_id "
         "    WHERE plan.plan_key GLOB 'openai_subscription_codex_local:*' "
+        "       OR plan.plan_key GLOB 'openai_subscription_codex_account:*' "
+        "       OR plan.plan_key IN ('kimi_subscription_api:interval', 'kimi_subscription_api:weekly', "
+        "                            'cursor_subscription_api:auto', 'cursor_subscription_api:api') "
         "    GROUP BY q.provider_id, q.account_id, q.plan_id "
         "    HAVING MAX(q.snapshot_time_utc) < latest.latest_snapshot_time"
         ") "
@@ -2367,7 +2390,9 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
         "           CASE WHEN qs.limit_value IS NOT NULL THEN qs.limit_value - qs.used_value ELSE 0 END), "
         "       qs.confidence_tier, qs.window_end_utc, qs.window_start_utc, qs.account_id, "
         "       p.provider_key = 'openai' AND (pl.plan_key = 'openai_subscription_codex_local' "
-        "           OR pl.plan_key GLOB 'openai_subscription_codex_local:*') AS codex_sample, a.account_key "
+        "           OR pl.plan_key GLOB 'openai_subscription_codex_local:*' "
+        "           OR pl.plan_key GLOB 'openai_subscription_codex_account:*') AS codex_sample, a.account_key, "
+        "latest.older_plan IS NOT NULL "
         "FROM requested latest "
         "JOIN quota_snapshots qs "
         "  ON qs.provider_id = latest.provider_id AND qs.account_id = latest.account_id "
@@ -2377,6 +2402,7 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
         "JOIN accounts a ON a.id = qs.account_id AND a.provider_id = p.id "
         "LEFT JOIN plans pl ON pl.id = qs.plan_id "
         "WHERE p.enabled = 1 AND COALESCE(pl.plan_key, '') NOT GLOB 'claude_subscription_statusline:*' "
+        "AND (pl.plan_key IS NULL OR (pl.plan_key <> ?3 AND pl.plan_key NOT GLOB ?4)) "
         "AND (latest.latest_claude_source_time IS NULL OR qs.basis_summary = ?1) "
         "AND (p.provider_key <> 'claude_code' OR qs.id = ("
         "    SELECT MAX(other.id) FROM quota_snapshots other "
@@ -2388,7 +2414,7 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
         "ORDER BY p.display_name ASC, qs.snapshot_time_utc DESC, COALESCE(pl.display_name, '') ASC, "
         "         CASE WHEN codex_sample THEN qs.snapshot_subsecond_ns END DESC, "
         "         CASE WHEN codex_sample THEN -qs.id ELSE qs.id END;",
-        {kClaudeSourceDaySnapshotBasis, formatTimeUtcIso(now)});
+        {kClaudeSourceDaySnapshotBasis, formatTimeUtcIso(now), inactive, inactive + ":*"});
     if (!result.success() || result.rowCount() == 0) {
         return std::nullopt;
     }
@@ -2480,13 +2506,14 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
         QuotaInfo quota = makeQuota(quotaPlanLabelForProvider(providerKey, "", planKey, result.getString(row, 4)),
                                     result.getString(row, 5), used, limit, result.getString(row, 9), remaining);
         if (isCodexSample) {
-            quota.providerSurface = "openai_subscription_codex_local";
+            quota.providerSurface = planKey.substr(0, planKey.find(':'));
             quota.observationTime = snapshotTimeLabel;
             quota.windowStart = parseRuntimeTimestamp(result.getString(row, 11));
             quota.windowResetAt = codexResetAt;
         } else if (providerKey == "grok" || providerKey == "cursor" ||
                    (providerKey == "kimi" && planKey.substr(0, planKey.find(':')) == "kimi_subscription_api")) {
             quota.providerSurface = providerKey + "_subscription_api";
+            quota.observationTime = snapshotTimeLabel;
             const auto resetTime = parseRuntimeTimestamp(result.getString(row, 10));
             quota.windowResetAt = resetTime > snapshotTime ? resetTime : 0;
         } else if (providerKey == "minimax") {
@@ -2500,6 +2527,9 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
             const auto resetTime = parseRuntimeTimestamp(result.getString(row, 10));
             quota.windowResetAt = resetTime > snapshotTime ? resetTime : 0;
         }
+        if (result.getBool(row, 15) && !isCodexSample &&
+            (providerIt->quotas.empty() || !compatibleSubscriptionWindows(providerIt->quotas.front(), quota)))
+            continue;
         providerIt->quotas.push_back(std::move(quota));
     }
 
@@ -2515,16 +2545,6 @@ std::optional<DashboardViewModel> buildDashboardViewModelFromPersistedQuotaSnaps
 }
 
 std::string quotaPlanLabelForResponse(const std::string& providerKey, const QuotaResponse& quota) {
-    if (quota.providerSurface == "openai_subscription_codex_local") {
-        return quotaPlanLabelForProvider(providerKey, quota.providerSurface);
-    }
-    if (quota.providerSurface == "minimax_subscription_coding_plan") {
-        return quotaPlanLabelForProvider(providerKey, quota.providerSurface);
-    }
-    if (quota.providerSurface == "minimax_subscription_token_plan") {
-        return quotaPlanLabelForProvider(providerKey, quota.providerSurface);
-    }
-
     return quotaPlanLabelForProvider(providerKey, quota.providerSurface);
 }
 
@@ -2602,7 +2622,7 @@ void applyRuntimeStateToViewModel(DashboardViewModel& viewModel) {
 }
 
 bool isUndatedLocalSnapshot(const QuotaResponse& quota) {
-    return quota.snapshotTime <= 0 && (quota.providerSurface == "openai_subscription_codex_local" ||
+    return quota.snapshotTime <= 0 && (isCodexQuotaSurface(quota.providerSurface) ||
                                        quota.providerSurface == ClaudeCodeLocalParser::kProviderSurface);
 }
 
@@ -2657,7 +2677,7 @@ bool isSubscriptionQuotaReading(const ProviderStatus& provider, const QuotaInfo&
             provider.providerKey == "kimi";
     }
 
-    if (surface == "openai_subscription_codex_local" || surface == "minimax_subscription_coding_plan" ||
+    if (isCodexQuotaSurface(surface) || surface == "minimax_subscription_coding_plan" ||
         surface == "minimax_subscription_token_plan" || surface == "kimi_subscription_api" ||
         surface == ClaudeCodeAdapter::subscriptionSurface || surface == "grok_subscription_api" ||
         surface == "cursor_subscription_api") {
@@ -2669,11 +2689,12 @@ bool isSubscriptionQuotaReading(const ProviderStatus& provider, const QuotaInfo&
 
 void retainLastKnownDashboardQuota(DashboardViewModel& next, const DashboardViewModel& previous, std::time_t now) {
     for (auto& provider : next.providers) {
-        const bool partialCodex = provider.providerKey == "openai" && provider.quotas.size() == 1 &&
-                                  provider.quotas.front().providerSurface == "openai_subscription_codex_local" &&
-                                  provider.quotas.front().secondaryRemainingPercentage < 0;
+        const bool partial = provider.quotas.size() == 1 && provider.quotas.front().secondaryRemainingPercentage < 0 &&
+                             (isCodexQuotaSurface(provider.quotas.front().providerSurface) ||
+                              provider.quotas.front().providerSurface == "kimi_subscription_api" ||
+                              provider.quotas.front().providerSurface == "cursor_subscription_api");
         if (!provider.isEnabled ||
-            (!partialCodex && (provider.state != ProviderState::Offline || !provider.quotas.empty()))) {
+            (!partial && (provider.state != ProviderState::Offline || !provider.quotas.empty()))) {
             continue;
         }
 
@@ -2690,12 +2711,17 @@ void retainLastKnownDashboardQuota(DashboardViewModel& next, const DashboardView
         }
 
         const auto& previousQuota = prior->lastKnownQuota ? prior->lastKnownQuota->quotas : prior->quotas;
-        if (partialCodex) {
+        if (partial) {
             // Carry the other window through the first live publication without persisting a synthetic sample.
             for (auto saved : previousQuota) {
                 if (saved.providerSurface != provider.quotas.front().providerSurface)
                     continue;
-                if (saved.windowType == provider.quotas.front().windowType && saved.secondaryRemainingPercentage >= 0) {
+                // Codex keeps a pair in one row. Kimi and Cursor have separate
+                // detail rows, so keep the original observation from that row.
+                if (provider.providerKey != "openai" && !compatibleSubscriptionWindows(provider.quotas.front(), saved))
+                    continue;
+                if (provider.providerKey == "openai" && saved.windowType == provider.quotas.front().windowType &&
+                    saved.secondaryRemainingPercentage >= 0) {
                     saved.windowType = saved.secondaryWindowType;
                     saved.windowStart = saved.secondaryWindowStart;
                     saved.windowResetAt = saved.secondaryWindowResetAt;
@@ -2710,6 +2736,8 @@ void retainLastKnownDashboardQuota(DashboardViewModel& next, const DashboardView
                 saved.secondaryRemainingPercentage = -1;
                 saved.secondaryWindowStart = saved.secondaryWindowResetAt = 0;
                 provider.quotas.push_back(std::move(saved));
+                if (provider.providerKey != "openai")
+                    break;
             }
             continue;
         }
@@ -2718,8 +2746,11 @@ void retainLastKnownDashboardQuota(DashboardViewModel& next, const DashboardView
         for (const auto& quota : previousQuota) {
             const bool matchingPlan = provider.providerKey != "minimax" ||
                                       (!provider.quotaSource.empty() && quota.providerSurface == provider.quotaSource);
-            const bool undatedCodexQuota =
-                prior->providerKey == "openai" && quota.providerSurface == "openai_subscription_codex_local";
+            if (provider.providerKey == "openai" && isCodexQuotaSurface(quota.providerSurface) &&
+                quota.providerSurface !=
+                    (provider.quotaSource.empty() ? "openai_subscription_codex_local" : provider.quotaSource))
+                continue;
+            const bool undatedCodexQuota = prior->providerKey == "openai" && isCodexQuotaSurface(quota.providerSurface);
             if (matchingPlan && (!reading.lastSyncTime.empty() || undatedCodexQuota) &&
                 isSubscriptionQuotaReading(*prior, quota)) {
                 reading.quotas.push_back(quota);
@@ -2798,7 +2829,8 @@ std::vector<TaskbarMetrics> buildTaskbarMetricsFromViewModel(
             metric.secondaryWindowResetAt = quota.secondaryWindowResetAt;
             metric.confidenceTier = quota.confidenceTier;
             metric.providerSurface = quota.providerSurface;
-            metric.lastUpdated = (lastUpdated > 0) ? lastUpdated : now;
+            const auto observed = parseRuntimeTimestamp(quota.observationTime);
+            metric.lastUpdated = observed > 0 ? observed : (lastUpdated > 0 ? lastUpdated : now);
             if (isLimitlessLocalActivityQuota(provider, quota)) {
                 metric.kind = TaskbarMetricKind::PersistedActivity;
                 metric.summaryLabel = provider.displayName + " local";
@@ -2916,7 +2948,8 @@ std::vector<TaskbarMetrics> buildSubscriptionQuotaTaskbarMetricsFromViewModel(
         metric.secondaryWindowResetAt = quota.secondaryWindowResetAt;
         metric.confidenceTier = quota.confidenceTier;
         metric.providerSurface = quota.providerSurface;
-        metric.lastUpdated = (lastUpdated > 0) ? lastUpdated : now;
+        const auto observed = parseRuntimeTimestamp(quota.observationTime);
+        metric.lastUpdated = observed > 0 ? observed : (lastUpdated > 0 ? lastUpdated : now);
         if (provider.providerKey == "openai" && viewModel.analysis.codexThroughput.hasData) {
             metric.tooltipDetail = buildOpenAICodexThroughputTooltipDetail(viewModel.analysis.codexThroughput);
         }
@@ -3740,8 +3773,9 @@ DashboardViewModel buildDashboardViewModelFromResolvedProviderData(
                         std::max<long long>(0, quota.secondaryUsed), std::max<long long>(0, quota.secondaryLimit),
                         quotaConfidenceTierForResponse(status.providerKey, quota),
                         std::max<long long>(0, quota.secondaryRemaining));
-                    if (quota.secondarySnapshotTime > 0)
-                        secondaryQuota.observationTime = formatTimeUtc(quota.secondarySnapshotTime);
+                    secondaryQuota.observationTime = quota.secondarySnapshotTime > 0
+                                                         ? formatTimeUtc(quota.secondarySnapshotTime)
+                                                         : quotaInfo.observationTime;
                     secondaryQuota.windowResetAt = quota.secondaryWindowEnd;
                     secondaryQuota.providerSurface = quota.providerSurface;
                     status.quotas.push_back(std::move(secondaryQuota));
@@ -3964,7 +3998,7 @@ public:
     std::function<void()> beforeRuntimePublicationForTesting;
     std::function<void()> beforeCodexSourceReadForTesting;
     std::function<void()> beforeCodexRolloutSampleForTesting;
-    std::optional<std::time_t> currentTimeForTesting;
+    std::atomic<std::time_t> currentTimeForTesting{-1};
 #endif
 
     Impl()
@@ -4157,8 +4191,8 @@ public:
                 }
 #endif
                 const auto effectivePreferences =
-                    refreshProviderRuntimeState(std::time(nullptr), requiresProviderDiscoveryRefresh, true,
-                                                &*preferences, analysisScope, requiresPersistedActivityRefresh);
+                    refreshProviderRuntimeState(requiresProviderDiscoveryRefresh, true, &*preferences, analysisScope,
+                                                requiresPersistedActivityRefresh);
                 {
                     std::lock_guard<std::mutex> lock(interactionWorkMutex);
                     activeInteractionPreferences.reset();
@@ -4203,8 +4237,8 @@ public:
 
     std::time_t currentTime() const {
 #ifdef JISTATS_ENABLE_TEST_HOOKS
-        if (currentTimeForTesting.has_value()) {
-            return *currentTimeForTesting;
+        if (const auto simulated = currentTimeForTesting.load(); simulated != -1) {
+            return simulated;
         }
 #endif
         return std::time(nullptr);
@@ -4378,7 +4412,7 @@ public:
             const std::string confidenceTier = quotaConfidenceTierForResponse(providerKey, quota);
             const std::string displayName = quotaPlanLabelForResponse(providerKey, quota);
             QuotaSnapshotKind snapshotKind = QuotaSnapshotKind::Count;
-            if (providerKey == "openai" && quota.providerSurface == "openai_subscription_codex_local") {
+            if (providerKey == "openai" && isCodexQuotaSurface(quota.providerSurface)) {
                 snapshotKind = QuotaSnapshotKind::CodexPercentage;
             } else if (providerKey == "grok" || providerKey == "cursor" ||
                        quota.providerSurface == ClaudeCodeAdapter::subscriptionSurface) {
@@ -4802,7 +4836,7 @@ public:
             if (shouldStopMiniMaxValidation()) {
                 return;
             }
-            refreshProviderRuntimeState(currentTime(), refreshProviderDiscovery, importLocalActivity);
+            refreshProviderRuntimeState(refreshProviderDiscovery, importLocalActivity);
         });
     }
 
@@ -5047,7 +5081,7 @@ public:
                 if (watcherActive) {
                     if (detectOpenAICodexRolloutUpdate(generation)) {
                         unchangedPasses = 0;
-                        refreshProviderRuntimeState(std::time(nullptr), false, false);
+                        refreshProviderRuntimeState(false, false);
                     } else {
                         ++unchangedPasses;
                     }
@@ -5078,7 +5112,7 @@ public:
                 if (watcherActive) {
                     if (detectLocalProviderArtifactUpdate()) {
                         localProviderWatcherUnchangedPasses = 0;
-                        refreshProviderRuntimeState(std::time(nullptr), false, true);
+                        refreshProviderRuntimeState(false, true);
                     } else {
                         ++localProviderWatcherUnchangedPasses;
                     }
@@ -5103,7 +5137,6 @@ public:
         joinMiniMaxRefreshThread();
         miniMaxRefreshThread = std::thread([this]() {
             while (!shouldStopMiniMaxValidation()) {
-                const std::time_t now = currentTime();
                 const unsigned subscriptionMask = subscriptionWatchMask.load();
                 const bool additionalSubscriptions = subscriptionMask != 0;
                 const auto miniMaxActive = [this]() {
@@ -5111,11 +5144,11 @@ public:
                     return shouldRunMiniMaxRefreshWatcher();
                 };
                 if (additionalSubscriptions || miniMaxActive()) {
-                    refreshProviderRuntimeState(now, false, false);
+                    refreshProviderRuntimeState(false, false);
                 }
 
                 std::unique_lock<std::mutex> refreshLock(runtimeRefreshMutex);
-                auto interval = nextMiniMaxRefreshWaitInterval(now);
+                auto interval = nextMiniMaxRefreshWaitInterval(currentTime());
                 refreshLock.unlock();
                 if (additionalSubscriptions) {
                     interval = std::min(interval, miniMaxRefreshPollInterval);
@@ -5777,7 +5810,7 @@ public:
             }
 
             if (!shouldStopMiniMaxValidation()) {
-                refreshProviderRuntimeState(std::time(nullptr), true, true);
+                refreshProviderRuntimeState(true, true);
             }
         });
     }
@@ -6007,7 +6040,7 @@ public:
             std::lock_guard<std::mutex> actionLock(miniMaxCredentialActionMutex);
             return applyMiniMaxCredentialAction(request);
         }();
-        refreshProviderRuntimeState(std::time(nullptr), true, true);
+        refreshProviderRuntimeState(true, true);
         return result;
     }
 
@@ -6269,7 +6302,7 @@ public:
     }
 
     DashboardNoticeActionResult handleOfflineRetryAction() {
-        refreshProviderRuntimeState(std::time(nullptr), true, true);
+        refreshProviderRuntimeState(true, true);
 
         DashboardNoticeActionResult result;
         const DashboardViewModel refreshed = dashboardPresenter.getViewModel();
@@ -7127,8 +7160,9 @@ public:
     std::optional<DashboardViewModel> buildPersistedStartupHydrationViewModel(
         std::time_t now,
         const DashboardPreferences& preferences) {
-        auto viewModel =
-            buildDashboardViewModelFromPersistedQuotaSnapshots(now, storageService, preferences);
+        const auto codex = preferences.openaiSubscriptionTrackingEnabled ? resolveOpenAIRuntimeAdapter() : nullptr;
+        auto viewModel = buildDashboardViewModelFromPersistedQuotaSnapshots(
+            now, storageService, preferences, codex && codex->hasDirectQuotaApiConfigured());
         if (!viewModel.has_value()) {
             return std::nullopt;
         }
@@ -7235,11 +7269,14 @@ public:
     }
 
     DashboardPreferences
-    refreshProviderRuntimeState(std::time_t now, bool refreshProviderDiscovery, bool importLocalActivity,
+    refreshProviderRuntimeState(bool refreshProviderDiscovery, bool importLocalActivity,
                                 const DashboardPreferences* requestedSettings = nullptr,
                                 const std::optional<AnalysisScopeState>& requestedScope = std::nullopt,
                                 bool refreshLocalPresenters = false) {
         std::lock_guard<std::mutex> refreshLock(runtimeRefreshMutex);
+        // A queued worker may have been overtaken by a newer refresh. Sample
+        // the clock in execution order so it cannot rewind the poll budget.
+        const auto now = currentTime();
         DashboardViewModel currentViewModel = dashboardPresenter.getViewModel();
         DashboardPreferences preferences = effectiveRuntimePreferences(
             storageAvailable || currentViewModel.appVersion.empty() ? loadPreferences() : currentViewModel.preferences);
@@ -8175,7 +8212,7 @@ DashboardHtmlExportResult AppController::exportHtmlReportForTesting(const std::s
 }
 
 void AppController::refreshRuntimeForTesting() {
-    pImpl->refreshProviderRuntimeState(pImpl->currentTime(), true, true);
+    pImpl->refreshProviderRuntimeState(true, true);
 }
 
 void AppController::setAfterSettingsDequeueForTesting(std::function<void()> callback) {
@@ -8205,7 +8242,7 @@ void AppController::applyDashboardPreferencesForTesting(const DashboardPreferenc
     pImpl->saveAnalysisScope(Impl::analysisScopeFromPreferences(effectivePreferences));
     pImpl->applyProviderPreferences(effectivePreferences);
     pImpl->syncPresentedPreferences(effectivePreferences);
-    pImpl->refreshProviderRuntimeState(std::time(nullptr), true, true);
+    pImpl->refreshProviderRuntimeState(true, true);
     pImpl->savePreferences(effectivePreferences);
     pImpl->saveAnalysisScope(Impl::analysisScopeFromPreferences(effectivePreferences));
     pImpl->syncPresentedPreferences(effectivePreferences);
@@ -8274,7 +8311,7 @@ void AppController::setCurrentTimeForTesting(std::time_t now) {
 }
 
 void AppController::clearCurrentTimeForTesting() {
-    pImpl->currentTimeForTesting.reset();
+    pImpl->currentTimeForTesting = -1;
 }
 
 void AppController::setScheduledExportPollIntervalForTesting(int intervalMs) {

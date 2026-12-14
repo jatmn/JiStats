@@ -817,6 +817,7 @@ TEST_CASE("Codex account limits select account windows and discard unrelated fie
             "secondary":{"usedPercent":43,"windowDurationMins":10080,"resetsAt":1800400000}}},
         "ignored":"do not retain"})");
     REQUIRE(quota.success);
+    CHECK(quota.providerSurface == "openai_subscription_codex_account");
     CHECK(quota.remaining == 88);
     CHECK(quota.secondaryRemaining == 57);
     CHECK(quota.secondaryWindowType == "weekly");
@@ -829,6 +830,12 @@ TEST_CASE("Codex account limits select account windows and discard unrelated fie
     CHECK(partial.windowType == "weekly");
     CHECK(partial.remaining == 100);
     CHECK(partial.secondaryLimit == 0);
+    const auto undated = read(R"({"rateLimitsByLimitId":null,"rateLimits":{
+        "primary":{"usedPercent":12,"windowDurationMins":null,"resetsAt":null},
+        "secondary":{"usedPercent":21,"windowDurationMins":10080,"resetsAt":1800400000}}})");
+    REQUIRE(undated.success);
+    CHECK(undated.windowType == "weekly");
+    CHECK(undated.remaining == 79);
     CHECK_FALSE(read(R"({"rateLimitsByLimitId":{"other":{}},
                      "rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1800003000}}})")
                     .success);

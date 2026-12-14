@@ -211,10 +211,8 @@ bool tryParseUsageEvent(const JsonValue& eventJson, const std::string& filePath,
     return true;
 }
 
-bool tryParseCodexRateLimitBucket(
-    const JsonValue& object,
-    const char* bucketKey,
-    CodexRateLimitBucket& bucket) {
+bool tryParseCodexRateLimitBucket(const JsonValue& object, const char* bucketKey, CodexRateLimitBucket& bucket,
+                                  bool allowUndated = false) {
     const JsonValue* bucketValue = object.getMember(bucketKey);
     if (!bucketValue || bucketValue->isNull()) {
         bucket = {};
@@ -244,6 +242,13 @@ bool tryParseCodexRateLimitBucket(
         resetsAtValue = bucketValue->getMember("resets_at");
     }
 
+    // The app-server schema allows null timestamps and durations. Keep a
+    // complete sibling, but never invent the missing window boundaries.
+    if (allowUndated &&
+        (!windowDurationValue || windowDurationValue->isNull() || !resetsAtValue || resetsAtValue->isNull())) {
+        bucket = {};
+        return true;
+    }
     if (!usedPercentValue || !tryGetFiniteNumber(*usedPercentValue, usedPercent) || usedPercent > 100 ||
         usedPercent < 0.0 || !windowDurationValue || !tryGetIntegralNumber(*windowDurationValue, windowDurationMins) ||
         windowDurationMins <= 0 || windowDurationMins > std::numeric_limits<int>::max() || !resetsAtValue ||
@@ -367,12 +372,14 @@ bool tryExtractCodexRateLimitObject(
 bool tryParseCodexRateLimitSnapshot(const JsonValue& rateLimitsObject, const std::string& sourceType,
                                     const std::string& sourcePath, std::time_t eventTime,
                                     CodexRateLimitSnapshot& snapshot) {
-    if (!tryParseCodexRateLimitBucket(rateLimitsObject, "primary", snapshot.primary)) {
+    if (!tryParseCodexRateLimitBucket(rateLimitsObject, "primary", snapshot.primary,
+                                      sourceType == "codex_app_server")) {
         snapshot.error = "Codex rate-limit record has an invalid primary bucket";
         return false;
     }
 
-    if (!tryParseCodexRateLimitBucket(rateLimitsObject, "secondary", snapshot.secondary)) {
+    if (!tryParseCodexRateLimitBucket(rateLimitsObject, "secondary", snapshot.secondary,
+                                      sourceType == "codex_app_server")) {
         snapshot.error = "Codex rate-limit record has an invalid secondary bucket";
         return false;
     }
@@ -623,7 +630,8 @@ bool tryMapCodexSnapshotToQuotaResponse(
         response.secondaryRemaining = response.secondaryLimit - response.secondaryUsed;
         response.secondaryWindowType = windowType(snapshot.secondary.windowDurationMinutes);
     }
-    response.providerSurface = "openai_subscription_codex_local";
+    response.providerSurface = snapshot.sourceType == "codex_app_server" ? "openai_subscription_codex_account"
+                                                                         : "openai_subscription_codex_local";
     response.rawResponse = snapshot.rawResponse;
     return true;
 }
@@ -676,9 +684,9 @@ bool OpenAIAdapter::hasDirectQuotaApiConfigured() const {
 
 QuotaResponse OpenAIAdapter::fetchQuota() {
     QuotaResponse q;
-    std::lock_guard<std::mutex> lock(pImpl->rolloutQuotaMutex);
     const auto configured = CodexAccount::configuredExecutable();
     if (!configured.empty()) {
+        q.providerSurface = "openai_subscription_codex_account";
         if (!isEnabled())
             return q;
         const auto result = CodexAccount::readLimits(configured);
@@ -686,11 +694,13 @@ QuotaResponse OpenAIAdapter::fetchQuota() {
         if (result)
             q = CodexAccount::mapLimits(*result, observed);
         if (!q.success) {
+            q.providerSurface = "openai_subscription_codex_account";
             q.snapshotTime = observed;
             q.error = "Check JISTATS_CODEX_EXE and sign in to Codex with ChatGPT";
         }
         return q;
     }
+    std::lock_guard<std::mutex> lock(pImpl->rolloutQuotaMutex);
     const std::string rolloutDirectory = resolveCodexRolloutDirectoryImpl();
     if (rolloutDirectory.empty()) {
         pImpl->rolloutQuotaCache.clear();

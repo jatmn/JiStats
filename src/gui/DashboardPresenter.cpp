@@ -4,6 +4,7 @@
 #include "db/StorageService.hpp"
 #include "db/SettingsService.hpp"
 #include "platform/WindowsAppAssets.hpp"
+#include "providers/openai/OpenAIAdapter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -478,8 +479,7 @@ bool isExternalSubscriptionQuota(const QuotaInfo& quota) {
 }
 
 std::string normalizedQuotaPlanLabel(const ProviderStatus& provider, const QuotaInfo& quota) {
-    if (quota.providerSurface == "openai_subscription_codex_local" ||
-        quota.planName == "Codex Local Pressure") {
+    if (isCodexQuotaSurface(quota.providerSurface) || quota.planName == "Codex Local Pressure") {
         return "Subscription";
     }
     if (quota.providerSurface == "minimax_subscription_coding_plan" ||
@@ -530,8 +530,7 @@ std::string normalizedUsageSummaryLabel(const ProviderStatus& provider, const Qu
 }
 
 bool isOpenAISubscriptionQuota(const ProviderStatus& provider, const QuotaInfo& quota) {
-    return provider.providerKey == "openai" &&
-        quota.providerSurface == "openai_subscription_codex_local";
+    return provider.providerKey == "openai" && isCodexQuotaSurface(quota.providerSurface);
 }
 
 bool isMiniMaxCodingPlanQuota(const ProviderStatus& provider, const QuotaInfo& quota) {
@@ -591,6 +590,9 @@ double normalizedUsedPercentage(const QuotaInfo& quota) {
 std::string quotaSourceLabel(const QuotaInfo& quota) {
     if (quota.providerSurface == "claude_subscription_statusline")
         return "Claude status line";
+    if (quota.providerSurface == "openai_subscription_codex_account") {
+        return "Codex account";
+    }
     if (quota.isBackfilled) {
         return "Backfilled";
     }
@@ -631,18 +633,16 @@ std::string providerQuotaUsedValue(const QuotaInfo& quota) {
 }
 
 std::string providerQuotaLimitValue(const QuotaInfo& quota) {
-    if (quota.providerSurface == "openai_subscription_codex_local" ||
-        quota.providerSurface == "kimi_subscription_api" || quota.providerSurface == "claude_subscription_statusline" ||
-        isExternalSubscriptionQuota(quota)) {
+    if (isCodexQuotaSurface(quota.providerSurface) || quota.providerSurface == "kimi_subscription_api" ||
+        quota.providerSurface == "claude_subscription_statusline" || isExternalSubscriptionQuota(quota)) {
         return "100%";
     }
     return formatOptionalNumber(quota.limit);
 }
 
 std::string providerQuotaRemainingValue(const QuotaInfo& quota) {
-    if (quota.providerSurface == "openai_subscription_codex_local" ||
-        quota.providerSurface == "kimi_subscription_api" || quota.providerSurface == "claude_subscription_statusline" ||
-        isExternalSubscriptionQuota(quota)) {
+    if (isCodexQuotaSurface(quota.providerSurface) || quota.providerSurface == "kimi_subscription_api" ||
+        quota.providerSurface == "claude_subscription_statusline" || isExternalSubscriptionQuota(quota)) {
         return formatPercentageLabel(quota.remainingPercentage);
     }
     return formatOptionalNumber(quota.remaining);

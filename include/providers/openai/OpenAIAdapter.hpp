@@ -3,6 +3,7 @@
 #include "providers/IProviderAdapter.hpp"
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <memory>
 #include <optional>
@@ -10,6 +11,10 @@
 namespace JiStats {
 
 class StorageService;
+
+inline bool isCodexQuotaSurface(std::string_view surface) {
+    return surface == "openai_subscription_codex_local" || surface == "openai_subscription_codex_account";
+}
 
 struct CodexRateLimitBucket {
     std::string bucketKey;
