@@ -5,6 +5,7 @@
 #include <atomic>
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -20,6 +21,7 @@
 #include <sqlite3.h>
 #endif
 
+#include "core/JsonParser.hpp"
 #include "db/SettingsService.hpp"
 #include "db/StorageService.hpp"
 #include "gui/AnalysisPresenter.hpp"
@@ -976,7 +978,7 @@ TEST_CASE("DashboardPresenter keeps all enabled quota accounts in Overview after
     CHECK(activityBounds.top < statusBounds.top);
 
     SendMessageW(viewport, WM_VSCROLL, SB_BOTTOM, 0);
-    CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"Quota unavailable") != nullptr);
+    CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"Sign in to Kimi Code to see subscription limits.") != nullptr);
     CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"ChatGPT / Codex / openai.disabled") == nullptr);
 
     const auto summaries = presenter.getUsageProgressSummariesForTesting();
@@ -1793,4 +1795,55 @@ TEST_CASE("Dashboard setup opens provider settings without enabling collection",
     REQUIRE(waitForCondition([&] { return !IsWindowVisible(kimi) && IsWindowVisible(chart); }));
     presenter.updateViewModel({});
     REQUIRE(waitForCondition([&] { return IsWindowVisible(kimi) && !IsWindowVisible(chart); }));
+}
+
+TEST_CASE("An enabled Claude account without quota opens its settings from Overview", "[dashboard_presenter][setup]") {
+    DashboardPresenter presenter;
+    REQUIRE(presenter.init());
+    auto model = makeQuotaViewModel();
+    model.preferences.claudeCodeEnabled = true;
+    model.preferences.openaiSubscriptionTrackingEnabled = true;
+    auto& quota = model.providers.front().quotas.front();
+    quota.providerSurface = "openai_subscription_codex_local";
+    quota.windowResetAt = std::time(nullptr) + 7200;
+    quota.windowStart = quota.windowResetAt - 18000;
+    presenter.updateViewModel(model);
+    const auto dashboard = FindWindowW(L"JiStatsDashboardWindow", nullptr);
+    REQUIRE(dashboard);
+    const auto viewport = FindWindowExW(dashboard, nullptr, L"JiStatsDashboardViewport", nullptr);
+    REQUIRE(viewport);
+    HWND button = nullptr;
+    REQUIRE(waitForCondition([&] {
+        button = FindWindowExW(viewport, nullptr, L"BUTTON", L"Claude settings");
+        return button && IsWindowVisible(button);
+    }));
+    const auto first = GetDlgItem(viewport, 1200);
+    REQUIRE(first);
+    wchar_t caption[2048]{};
+    REQUIRE(GetWindowTextW(first, caption, 2048) > 0);
+    CHECK(std::wstring(caption).find(L"5-hour") != std::wstring::npos);
+    CHECK(std::wstring(caption).find(L"Resets in 2h 0m") != std::wstring::npos);
+    CHECK(std::wstring(caption).find(L"resets ") != std::wstring::npos);
+    SendMessageW(button, BM_CLICK, 0, 0);
+    const auto settings = FindWindowW(L"JiStatsPreferencesWindow", nullptr);
+    REQUIRE(settings);
+    const auto entry = GetDlgItem(settingsPage(settings), 1125);
+    REQUIRE(entry);
+    CHECK(IsWindowVisible(entry));
+    CHECK((GetWindowLongPtrW(entry, GWL_STYLE) & ES_READONLY) != 0);
+    wchar_t command[32768]{};
+    REQUIRE(GetWindowTextW(entry, command, 32768) > 0);
+    // Validate the property as a user would paste it into an existing settings object.
+    JsonValue config;
+    REQUIRE(JsonParser::parse("{" + std::filesystem::path(command).u8string() + "}", config));
+    const auto* statusLine = config.getMember("statusLine");
+    REQUIRE(statusLine);
+    const auto* value = statusLine->getMember("command");
+    REQUIRE(value);
+    REQUIRE(value->isString());
+    const auto& line = value->getString();
+    CHECK(line.find('"') == 0);
+    CHECK(line.find(R"(.exe" --claude-statusline)") != std::string::npos);
+    CHECK(presenter.getViewModel().preferences.claudeCodeEnabled);
+    presenter.shutdown();
 }

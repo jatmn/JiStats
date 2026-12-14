@@ -602,3 +602,11 @@ TEST_CASE("MiniMax adapter getCapabilities returns expected list", "[minimax]") 
     REQUIRE(foundQuota);
     REQUIRE(foundUsage);
 }
+
+TEST_CASE("An unconfigured MiniMax subscription needs setup without a network outage", "[minimax][credentials]") {
+    MiniMaxAdapter adapter;
+    const auto response = adapter.fetchQuota();
+    CHECK_FALSE(response.success);
+    CHECK(response.unavailable);
+    CHECK_FALSE(response.error.empty());
+}

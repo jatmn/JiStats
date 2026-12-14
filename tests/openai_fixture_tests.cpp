@@ -560,6 +560,11 @@ TEST_CASE("OpenAI fetchQuota reports rollout discovery failures without falling 
 
         REQUIRE_FALSE(quota.success);
         CHECK(quota.error == "Codex rollout directory does not exist");
+        CHECK(quota.unavailable);
+        REQUIRE(std::filesystem::create_directories(userProfileRoot.path() / ".codex" / "sessions"));
+        const auto empty = adapter.fetchQuota();
+        CHECK_FALSE(empty.success);
+        CHECK(empty.unavailable);
     }
 
     {
@@ -579,6 +584,7 @@ TEST_CASE("OpenAI fetchQuota reports rollout discovery failures without falling 
             quota.error,
             Catch::Matchers::ContainsSubstring(
                 "Codex rollout files were found, but none contained a supported rate-limit snapshot"));
+        CHECK_FALSE(quota.unavailable);
         CHECK_THAT(quota.error, Catch::Matchers::ContainsSubstring("rollout-invalid.jsonl"));
     }
 }

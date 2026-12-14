@@ -20,6 +20,7 @@ struct CodexRateLimitBucket {
 
 struct CodexRateLimitSnapshot {
     bool success = false;
+    bool missingRollouts = false;
     std::string error;
     std::time_t snapshotTime = 0;
     std::time_t eventTime = 0;

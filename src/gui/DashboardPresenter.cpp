@@ -150,8 +150,7 @@ const wchar_t* codexAttributionSettingsInfo(CodexAttributionSaveError saveError)
         case CodexAttributionSaveError::Enable:
             return L"JiStats could not enable Codex model attribution. Select the checkbox to try again.";
         case CodexAttributionSaveError::None:
-            return L"JiStats reads the limits reported by Codex for your ChatGPT plan. Separate chat limits are "
-                   L"unavailable. "
+            return L"Shows Codex limits for your ChatGPT plan. Other chat limits are unavailable. "
                    L"Model attribution reads model names and token counts from the local Codex database.";
     }
     return L"";
@@ -378,6 +377,12 @@ std::optional<RECT> centeredRectForOwner(HWND owner, int width, int height) {
 #endif
 
 struct UsageProgressSummary {
+    int setupPage = 0;
+    std::string setupAction;
+    std::string windowLabel;
+    std::string secondaryWindowLabel;
+    bool expired = false;
+    bool secondaryExpired = false;
     std::string label;
     std::string detail;
     std::string status;
@@ -816,8 +821,9 @@ std::string localProviderToggleLabel(const std::string& providerKey) {
 
 std::string localProviderSettingsInfoText(const std::string& providerKey) {
     if (providerKey == "claude_code") {
-        return "Track local activity from the Claude Code stats cache. For 5-hour and 7-day limits, "
-               "set Claude Code's status line command to the full path of JiStats.exe followed by --claude-statusline.";
+        return "Enable tracking for local activity. For 5-hour and 7-day limits, copy the statusLine entry "
+               "below into Claude Code's settings.json. If you already have a status line, keep it and forward "
+               "its input to JiStats from your script.";
     }
     return "Track local tasks and sessions. Sign in to Kimi Code for subscription limits. "
            "JiStats uses the Kimi sign-in and saves refreshed credentials in Kimi's credential file.";
@@ -970,8 +976,64 @@ bool isSubscriptionQuota(const ProviderStatus& provider, const QuotaInfo& quota)
            quota.providerSurface.empty();
 }
 
-std::string quotaResetLabel(std::time_t reset) {
-    return reset > 0 ? "Resets " + formatResetTimeLabel(reset) : "Reset time unknown";
+std::string quotaResetLabel(std::time_t reset, std::time_t now) {
+    if (reset <= 0)
+        return "Reset time unknown";
+    if (reset <= now)
+        return "Reset passed. Awaiting update";
+    const auto minutes = (reset - now) / 60 + ((reset - now) % 60 != 0);
+    const auto hours = minutes / 60;
+    if (hours >= 24)
+        return "Resets in " + std::to_string(hours / 24) + "d " + std::to_string(hours % 24) + "h";
+    return "Resets in " + (hours ? std::to_string(hours) + "h " : "") + std::to_string(minutes % 60) + "m";
+}
+
+UsageProgressSummary setupSummary(const ProviderStatus& provider, const std::string& label) {
+    UsageProgressSummary row;
+    row.label = label;
+    row.status = "Needs setup";
+
+    const auto& key = provider.providerKey;
+    if (key == "openai") {
+        row.setupPage = 1;
+        row.setupAction = "Codex settings";
+        row.detail = "Sign in to Codex and start a session.";
+    } else if (key == "minimax") {
+        row.setupPage = 2;
+        row.setupAction = "MiniMax settings";
+        row.detail = "Choose a plan and validate its subscription key.";
+    } else if (key == "claude_code") {
+        row.setupPage = 3;
+        row.setupAction = "Claude settings";
+        row.detail = "Connect the Claude Code status line for limits.";
+    } else if (key == "kimi") {
+        row.setupPage = 4;
+        row.setupAction = "Kimi settings";
+        row.detail = "Sign in to Kimi Code to see subscription limits.";
+    } else {
+        row.setupPage = 5;
+        row.setupAction = key == "grok" ? "Grok settings" : "Cursor settings";
+        row.detail = provider.detectionMessage;
+        if (row.detail.empty())
+            row.detail = key == "grok" ? "Run grok login in the Grok CLI." : "Set CURSOR_API_KEY and restart JiStats.";
+    }
+    if (provider.state == ProviderState::Offline) {
+        row.status = "Offline";
+        if (key == "openai") {
+            if (provider.quotaSource == "openai_subscription_codex_account")
+                row.detail = "Check JISTATS_CODEX_EXE and sign in to Codex with ChatGPT.";
+        } else {
+            row.detail = "Check your connection and sign-in. JiStats will retry.";
+        }
+    } else if (provider.detectionMessage == "Checking subscription quota") {
+        row.status = "Checking";
+        row.detail = "Waiting for the first reading.";
+        row.setupPage = 0;
+    } else if (provider.locallyDetected && (key == "kimi" || key == "claude_code")) {
+        row.status = "Local activity";
+    }
+    row.overlayText = row.detail;
+    return row;
 }
 
 std::string quotaStatusLabel(const ProviderStatus& provider, const QuotaInfo& quota) {
@@ -989,6 +1051,7 @@ std::string quotaStatusLabel(const ProviderStatus& provider, const QuotaInfo& qu
 
 std::vector<UsageProgressSummary> buildUsageProgressSummaries(const DashboardViewModel& model) {
     std::vector<UsageProgressSummary> summaries;
+    const auto now = std::time(nullptr);
     std::map<std::string, int> providerCounts;
     for (const auto& provider : model.providers) {
         if (provider.isEnabled) {
@@ -1014,9 +1077,10 @@ std::vector<UsageProgressSummary> buildUsageProgressSummaries(const DashboardVie
             summary.label = normalizedUsageSummaryLabel(provider, quota) + accountSuffix;
             summary.status = quotaStatusLabel(provider, quota);
             summary.percentage = static_cast<int>(std::clamp(quota.remainingPercentage, 0.0, 100.0) + 0.5);
-            summary.overlayText = quotaWindowLabel(provider, quota, quota.windowType) + ": " +
-                                  formatPercentageLabel(summary.percentage) + " remaining";
-            summary.resetText = quotaResetLabel(quota.windowResetAt);
+            summary.expired = quota.windowResetAt > 0 && quota.windowResetAt <= now;
+            summary.windowLabel = quotaWindowLabel(provider, quota, quota.windowType);
+            summary.overlayText = summary.windowLabel + ": " + formatPercentageLabel(summary.percentage) + " remaining";
+            summary.resetText = quotaResetLabel(quota.windowResetAt, now);
 
             std::ostringstream detail;
             detail << formatPercentageLabel(quota.remainingPercentage) << " remaining";
@@ -1031,9 +1095,11 @@ std::vector<UsageProgressSummary> buildUsageProgressSummaries(const DashboardVie
             if (isPairedSubscriptionQuotaSummary(provider, quota)) {
                 summary.secondaryPercentage =
                     static_cast<int>(std::clamp(quota.secondaryRemainingPercentage, 0.0, 100.0) + 0.5);
-                summary.secondaryOverlayText = quotaWindowLabel(provider, quota, quota.secondaryWindowType, true) +
-                                               ": " + formatPercentageLabel(summary.secondaryPercentage) + " remaining";
-                summary.secondaryResetText = quotaResetLabel(quota.secondaryWindowResetAt);
+                summary.secondaryExpired = quota.secondaryWindowResetAt > 0 && quota.secondaryWindowResetAt <= now;
+                summary.secondaryWindowLabel = quotaWindowLabel(provider, quota, quota.secondaryWindowType, true);
+                summary.secondaryOverlayText = summary.secondaryWindowLabel + ": " +
+                                               formatPercentageLabel(summary.secondaryPercentage) + " remaining";
+                summary.secondaryResetText = quotaResetLabel(quota.secondaryWindowResetAt, now);
                 detail << " | "
                        << (quota.secondaryWindowType == "weekly"
                                ? "Weekly"
@@ -1054,14 +1120,21 @@ std::vector<UsageProgressSummary> buildUsageProgressSummaries(const DashboardVie
             summaries.push_back(std::move(summary));
         }
         if (start == summaries.size()) {
-            UsageProgressSummary summary;
-            summary.label = providerLabel;
-            summary.status = provider.state == ProviderState::Sample ? "" : providerStateLabel(provider.state);
-            summary.overlayText = "Quota unavailable";
-            summary.detail = provider.detectionMessage;
-            summaries.push_back(std::move(summary));
+            summaries.push_back(setupSummary(provider, providerLabel));
         }
     }
+    // The controller suppresses missing Claude files and keeps activity separate from quota.
+    if (model.preferences.claudeCodeEnabled && !model.startupPending &&
+        std::none_of(model.providers.begin(), model.providers.end(), [](const ProviderStatus& provider) {
+            return provider.isEnabled && provider.providerKey == "claude_code" && isSubscriptionProvider(provider);
+        })) {
+        ProviderStatus claude;
+        claude.providerKey = "claude_code";
+        claude.locallyDetected = model.claudeCodeLocallyDetected;
+        claude.state = ProviderState::Sample;
+        summaries.push_back(setupSummary(claude, "Claude Code"));
+    }
+    std::stable_partition(summaries.begin(), summaries.end(), [](const auto& row) { return row.percentage >= 0; });
     return summaries;
 }
 #endif
@@ -1249,6 +1322,7 @@ public:
     HWND claudeCodeEnableCheckbox = nullptr;
     HWND claudeCodeStatus = nullptr;
     HWND claudeCodeDetail = nullptr;
+    HWND claudeStatusLineEntry = nullptr;
     HWND externalSubscriptionsGroup = nullptr;
     HWND externalSubscriptionsInfo = nullptr;
     HWND grokSubscriptionCheckbox = nullptr;
@@ -1312,12 +1386,14 @@ public:
         HWND label = nullptr;
         HWND status = nullptr;
         HWND bar = nullptr;
+        HWND setup = nullptr;
+        int setupPage = 0;
         int percentage = -1;
         int secondaryPercentage = -1;
         COLORREF barColor = RGB(46, 139, 87);
         COLORREF secondaryBarColor = RGB(46, 139, 87);
-        std::wstring overlayText;
-        std::wstring secondaryOverlayText;
+        std::wstring windowLabel;
+        std::wstring secondaryWindowLabel;
         std::wstring resetText;
         std::wstring secondaryResetText;
         std::wstring detailTooltipText;
@@ -1402,6 +1478,8 @@ public:
     static constexpr UINT_PTR kDashboardChartRefreshTimerId = 1300;
     static constexpr UINT kDashboardChartRefreshIntervalMs = 60 * 1000;
     static constexpr int kSetupActionId = 1020;
+    static constexpr int kProviderSetupId = 1030;
+    static constexpr int kClaudeStatusLineEntryId = 1125;
     static constexpr int kDefaultWidth = 940;
     static constexpr int kDefaultHeight = 580;
     static constexpr int kMinWidth = 620;
@@ -1783,9 +1861,10 @@ public:
             setFont(control, dashboardSectionFont);
         }
         for (const auto& row : usageRows) {
-            setFont(row.label, dashboardLabelFont);
+            setFont(row.label, dashboardSectionFont);
             setFont(row.status, dashboardBodyFont);
             setFont(row.bar, dashboardBodyFont);
+            setFont(row.setup, dashboardBodyFont);
         }
         for (const auto& action : setupActions) {
             setFont(action.button, dashboardLabelFont);
@@ -2194,6 +2273,7 @@ public:
             ShowWindow(usageRows[index].label, flag);
             ShowWindow(usageRows[index].status, flag);
             ShowWindow(usageRows[index].bar, flag);
+            ShowWindow(usageRows[index].setup, usageRows[index].setupPage ? flag : SW_HIDE);
         }
         ShowWindow(quotaEmptyText, overview && quotaRowCount == 0 ? SW_SHOWNA : SW_HIDE);
         for (HWND control : {activityGroup, activityWindows, activityText}) {
@@ -2267,13 +2347,8 @@ public:
             }
         }
 
-        const HWND claudeControls[] = {
-            claudeCodeGroup,
-            claudeCodeInfo,
-            claudeCodeEnableCheckbox,
-            claudeCodeStatus,
-            claudeCodeDetail
-        };
+        const HWND claudeControls[] = {claudeCodeGroup,  claudeCodeInfo,   claudeCodeEnableCheckbox,
+                                       claudeCodeStatus, claudeCodeDetail, claudeStatusLineEntry};
         for (HWND control : claudeControls) {
             if (control != nullptr) {
                 ShowWindow(control, claudeFlag);
@@ -2550,16 +2625,18 @@ public:
             MoveWindow(claudeCodeGroup, pageLeft, pageTop, pageWidth, pageHeight, TRUE);
         }
         if (claudeCodeInfo != nullptr) {
-            MoveWindow(claudeCodeInfo, innerLeft, innerTop + px(8), innerWidth - px(12), px(84), TRUE);
+            MoveWindow(claudeCodeInfo, innerLeft, innerTop + px(8), innerWidth - px(12), px(65), TRUE);
         }
+        if (claudeStatusLineEntry != nullptr)
+            MoveWindow(claudeStatusLineEntry, innerLeft, innerTop + px(77), innerWidth - px(12), px(53), TRUE);
         if (claudeCodeEnableCheckbox != nullptr) {
-            MoveWindow(claudeCodeEnableCheckbox, innerLeft, innerTop + px(106), px(280), rowHeight, TRUE);
+            MoveWindow(claudeCodeEnableCheckbox, innerLeft, innerTop + px(137), px(280), rowHeight, TRUE);
         }
         if (claudeCodeStatus != nullptr) {
-            MoveWindow(claudeCodeStatus, innerLeft, innerTop + px(138), innerWidth - px(12), px(20), TRUE);
+            MoveWindow(claudeCodeStatus, innerLeft, innerTop + px(167), innerWidth - px(12), px(20), TRUE);
         }
         if (claudeCodeDetail != nullptr) {
-            MoveWindow(claudeCodeDetail, innerLeft, innerTop + px(166), innerWidth - px(12), px(84), TRUE);
+            MoveWindow(claudeCodeDetail, innerLeft, innerTop + px(192), innerWidth - px(12), px(64), TRUE);
         }
 
         if (externalSubscriptionsGroup != nullptr) {
@@ -3227,8 +3304,8 @@ public:
             noticeHeight = std::max(px(56), px(33) + static_cast<int>(measured.bottom));
         }
 
-        const bool stackQuota = innerWidth < px(540);
-        const int quotaRowHeight = px(stackQuota ? 83 : 56);
+        const bool stackQuota = innerWidth < px(620);
+        const int quotaRowHeight = px(stackQuota ? 90 : 62);
         const int quotaTop = px(3) + (notice ? noticeHeight + gap : 0);
         const int setupColumns = innerWidth >= px(780) ? 3 : 2;
         const int quotaHeight =
@@ -3317,9 +3394,15 @@ public:
         for (size_t index = 0; index < quotaRowCount; ++index) {
             const auto& row = usageRows[index];
             const int y = quotaTop + px(32) + static_cast<int>(index) * quotaRowHeight;
-            move(row.label, innerLeft, y, quotaLabelWidth, px(17));
-            move(row.status, innerLeft, y + px(18), quotaLabelWidth, px(16));
-            move(row.bar, innerLeft + barOffset, y + (stackQuota ? px(35) : 0), innerWidth - barOffset, px(45));
+            const int top = y + (stackQuota ? px(31) : 0);
+            const int actionWidth = row.setupPage ? px(136) : 0;
+            const int labelWidth = stackQuota ? innerWidth / 2 : quotaLabelWidth;
+            move(row.label, innerLeft, y + px(3), labelWidth, px(19));
+            move(row.status, innerLeft + (stackQuota ? labelWidth : 0), y + px(stackQuota ? 3 : 24),
+                 quotaLabelWidth - (stackQuota ? labelWidth : 0), px(18));
+            move(row.bar, innerLeft + barOffset, top, innerWidth - barOffset - actionWidth, px(51));
+            if (row.setupPage)
+                move(row.setup, innerLeft + innerWidth - px(126), top + px(4), px(126), px(28));
         }
 
         overviewCards[1] = {};
@@ -4051,17 +4134,21 @@ public:
             row.label = create(SS_NOTIFY | SS_NOPREFIX | SS_ENDELLIPSIS);
             row.status = create(SS_NOTIFY | SS_NOPREFIX | SS_ENDELLIPSIS);
             row.bar = create(SS_OWNERDRAW | SS_NOTIFY, kUsageBarBaseId + static_cast<int>(usageRows.size()));
-            if (row.label == nullptr || row.status == nullptr || row.bar == nullptr) {
-                for (HWND control : {row.label, row.status, row.bar}) {
+            row.setup = CreateWindowExW(
+                0, L"BUTTON", L"", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON | BS_NOTIFY, 0, 0, 0, 0, dashboardViewport,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(kProviderSetupId)), GetModuleHandleW(nullptr), nullptr);
+            if (!row.label || !row.status || !row.bar || !row.setup) {
+                for (HWND control : {row.label, row.status, row.bar, row.setup}) {
                     if (control != nullptr) {
                         DestroyWindow(control);
                     }
                 }
                 return;
             }
-            SendMessageW(row.label, WM_SETFONT, reinterpret_cast<WPARAM>(dashboardLabelFont), FALSE);
+            SendMessageW(row.label, WM_SETFONT, reinterpret_cast<WPARAM>(dashboardSectionFont), FALSE);
             SendMessageW(row.status, WM_SETFONT, reinterpret_cast<WPARAM>(dashboardBodyFont), FALSE);
             SendMessageW(row.bar, WM_SETFONT, reinterpret_cast<WPARAM>(dashboardBodyFont), FALSE);
+            SendMessageW(row.setup, WM_SETFONT, reinterpret_cast<WPARAM>(dashboardBodyFont), FALSE);
             usageRows.push_back(std::move(row));
             for (HWND control : {usageRows.back().label, usageRows.back().status, usageRows.back().bar}) {
                 configureUsageTooltipTool(control);
@@ -4073,6 +4160,7 @@ public:
         const auto summaries = buildUsageProgressSummaries(model);
         ensureUsageRows(summaries.size());
         const size_t previousCount = quotaRowCount;
+        bool buttonsChanged = false;
         quotaRowCount = std::min(summaries.size(), usageRows.size());
 
         const auto colorForPercentage = [](int percentage) {
@@ -4087,29 +4175,37 @@ public:
         for (size_t index = 0; index < quotaRowCount; ++index) {
             auto& row = usageRows[index];
             const auto& summary = summaries[index];
+            buttonsChanged |= row.setupPage != summary.setupPage;
+            row.setupPage = summary.setupPage;
             setWindowText(row.label, summary.label);
             setWindowText(row.status, summary.status);
-            row.overlayText = utf8ToWide(summary.overlayText);
-            row.secondaryOverlayText = utf8ToWide(summary.secondaryOverlayText);
+            if (row.setupPage)
+                setWindowText(row.setup, summary.setupAction);
+            row.windowLabel = utf8ToWide(summary.windowLabel + (summary.expired ? " last reading" : " remaining"));
+            row.secondaryWindowLabel =
+                utf8ToWide(summary.secondaryWindowLabel + (summary.secondaryExpired ? " last reading" : " remaining"));
             row.resetText = utf8ToWide(summary.resetText);
             row.secondaryResetText = utf8ToWide(summary.secondaryResetText);
             row.detailTooltipText = utf8ToWide(summary.detail);
             row.percentage = summary.percentage;
             row.secondaryPercentage = summary.secondaryPercentage;
-            row.barColor = colorForPercentage(row.percentage);
-            row.secondaryBarColor = colorForPercentage(row.secondaryPercentage);
+            const auto past = RGB(109, 119, 134);
+            row.barColor = summary.expired ? past : colorForPercentage(row.percentage);
+            row.secondaryBarColor = summary.secondaryExpired ? past : colorForPercentage(row.secondaryPercentage);
 
-            std::wstring caption = row.overlayText;
+            std::wstring caption = utf8ToWide(summary.overlayText);
             if (!row.resetText.empty()) {
                 caption += L" / " + row.resetText;
             }
             if (row.secondaryPercentage >= 0) {
-                caption += L" | " + row.secondaryOverlayText + L" / " + row.secondaryResetText;
+                caption += L" | " + utf8ToWide(summary.secondaryOverlayText) + L" / " + row.secondaryResetText;
             }
+            if (row.percentage >= 0)
+                caption += L"\r\n" + row.detailTooltipText;
             setWindowText(row.bar, caption);
             InvalidateRect(row.bar, nullptr, FALSE);
         }
-        return quotaRowCount != previousCount;
+        return buttonsChanged || quotaRowCount != previousCount;
     }
 
     void syncRecordedActivity(const DashboardViewModel& model) {
@@ -4622,6 +4718,25 @@ public:
             nullptr,
             GetModuleHandleW(nullptr),
             nullptr);
+        // Offer a selectable property for the user's existing settings object.
+        // Do not change either the clipboard or Claude Code settings on their behalf.
+        std::wstring executable(32768, L'\0');
+        const DWORD count = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+        std::wstring entry;
+        if (count && count < executable.size()) {
+            executable.resize(count);
+            std::replace(executable.begin(), executable.end(), L'\\', L'/');
+            if (executable.find_first_of(L"\"$%!`\r\n") == std::wstring::npos)
+                entry =
+                    LR"("statusLine": {"type":"command","command":"\")" + executable + LR"(\" --claude-statusline"})";
+        }
+        if (entry.empty())
+            entry = L"Use a simple installation path for JiStats to generate the command.";
+        claudeStatusLineEntry =
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", entry.c_str(),
+                            WS_CHILD | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 0, 0, 0,
+                            0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kClaudeStatusLineEntryId)),
+                            GetModuleHandleW(nullptr), nullptr);
         claudeCodeEnableCheckbox = CreateWindowExW(
             0,
             L"BUTTON",
@@ -5478,6 +5593,7 @@ public:
                 claudeCodeEnableCheckbox = nullptr;
                 claudeCodeStatus = nullptr;
                 claudeCodeDetail = nullptr;
+                claudeStatusLineEntry = nullptr;
                 startupCheckbox = nullptr;
                 startupBackgroundCheckbox = nullptr;
                 miniMaxAccountsGroup = nullptr;
@@ -5794,6 +5910,19 @@ public:
             layoutMainControls();
             return 0;
         case WM_COMMAND:
+            if (LOWORD(wParam) == kProviderSetupId && !overviewLayout.setup) {
+                for (size_t index = 0; index < quotaRowCount; ++index) {
+                    const auto& row = usageRows[index];
+                    if (row.setup != reinterpret_cast<HWND>(lParam) || !row.setupPage)
+                        continue;
+                    if (HIWORD(wParam) == BN_SETFOCUS)
+                        revealOverviewControl(row.setup);
+                    else if (HIWORD(wParam) == BN_CLICKED)
+                        openPreferencesWindow(row.setupPage);
+                    break;
+                }
+                return 0;
+            }
             if (LOWORD(wParam) >= kSetupActionId && LOWORD(wParam) < kSetupActionId + setupActions.size()) {
                 const auto& action = setupActions[LOWORD(wParam) - kSetupActionId];
                 if (HIWORD(wParam) == BN_SETFOCUS)
@@ -6151,27 +6280,38 @@ public:
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
 
-        const auto segment = [&](LONG left, LONG right, int percentage, COLORREF color, const std::wstring& text,
-                                 const std::wstring& reset) {
-            RECT label{left, rect.top, right, rect.top + scaledPixels(16)};
-            SelectObject(dc, dashboardLabelFont);
-            DrawTextW(dc, text.c_str(), -1, &label, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            if (percentage < 0 || right <= left) {
-                return;
-            }
+        if (row.percentage < 0) {
+            RECT hint = rect;
+            hint.top += scaledPixels(10);
+            SelectObject(dc, dashboardBodyFont);
+            DrawTextW(dc, row.detailTooltipText.c_str(), -1, &hint, DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+            RestoreDC(dc, saved);
+            return;
+        }
 
-            RECT track{left, rect.top + scaledPixels(17), right, rect.top + scaledPixels(28)};
-            DesktopTheme::fill(dc, track, dashboardColor(RGB(239, 241, 246), COLOR_WINDOW));
+        const auto segment = [&](LONG left, LONG right, int percentage, COLORREF color, const std::wstring& windowLabel,
+                                 const std::wstring& reset) {
+            if (percentage < 0 || right <= left)
+                return;
+            const int valueWidth = scaledPixels(64);
+            const std::wstring value = std::to_wstring(percentage) + L"%";
+            RECT label{left, rect.top, right - valueWidth, rect.top + scaledPixels(23)};
+            SelectObject(dc, dashboardLabelFont);
+            DrawTextW(dc, windowLabel.c_str(), -1, &label, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            RECT number{right - valueWidth, rect.top, right, label.bottom};
+            SelectObject(dc, dashboardTitleFont);
+            DrawTextW(dc, value.c_str(), -1, &number, DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_NOPREFIX);
+
+            RECT track{left, rect.top + scaledPixels(25), right, rect.top + scaledPixels(33)};
+            DesktopTheme::fill(dc, track, dashboardColor(RGB(225, 231, 241), COLOR_WINDOW));
             if (desktopTheme.usesHighContrast()) {
                 FrameRect(dc, &track, GetSysColorBrush(COLOR_WINDOWTEXT));
                 InflateRect(&track, -1, -1);
-            } else {
-                DrawEdge(dc, &track, EDGE_SUNKEN, BF_RECT | BF_ADJUST);
             }
             track.right = track.left + MulDiv(percentage, track.right - track.left, 100);
             DesktopTheme::fill(dc, track, dashboardColor(color, COLOR_HIGHLIGHT));
 
-            RECT resetBounds{left, rect.top + scaledPixels(30), right, rect.bottom};
+            RECT resetBounds{left, rect.top + scaledPixels(35), right, rect.bottom};
             SelectObject(dc, dashboardBodyFont);
             DrawTextW(dc, reset.c_str(), -1, &resetBounds, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         };
@@ -6179,11 +6319,11 @@ public:
         const bool paired = row.secondaryPercentage >= 0;
         const int gap = scaledPixels(10);
         const int middle = (rect.left + rect.right) / 2;
-        segment(rect.left, paired ? middle - gap / 2 : rect.right, row.percentage, row.barColor, row.overlayText,
+        segment(rect.left, paired ? middle - gap / 2 : rect.right, row.percentage, row.barColor, row.windowLabel,
                 row.resetText);
         if (paired) {
             segment(middle + gap / 2, rect.right, row.secondaryPercentage, row.secondaryBarColor,
-                    row.secondaryOverlayText, row.secondaryResetText);
+                    row.secondaryWindowLabel, row.secondaryResetText);
         }
         RestoreDC(dc, saved);
     }
