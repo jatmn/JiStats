@@ -3979,6 +3979,44 @@ TEST_CASE("AppController refreshes OpenAI Codex quotas when the local rollout sn
     app.shutdown();
 }
 
+TEST_CASE("An empty Codex folder changes from setup to offline only after observing quota",
+          "[app][openai][quota_freshness]") {
+    requireSqlite();
+    TempTestDatabase db;
+    seedStartupPreferences(db.path(), false, false, true);
+    TempTestDirectory home("jistats_codex_setup");
+    ScopedEnvironmentVariable codexHome("CODEX_HOME", home.path().string());
+    ScopedEnvironmentVariable localOnly("JISTATS_CODEX_EXE", "");
+    auto manager = std::make_shared<ProviderManager>();
+    manager->addProvider(std::make_shared<OpenAIAdapter>());
+    AppController app;
+    app.setHeadlessForTesting(true);
+    app.setDatabasePathForTesting(db.path());
+    app.setProviderManagerForTesting(manager);
+    REQUIRE(app.init());
+    const auto read = [&]() {
+        app.refreshRuntimeForTesting();
+        const auto dashboard = app.getDashboardViewModelForTesting();
+        const auto* provider = findProviderStatus(dashboard, "openai");
+        REQUIRE(provider);
+        return *provider;
+    };
+    const auto setup = read();
+    CHECK(setup.state == ProviderState::Sample);
+    CHECK_FALSE(setup.lastKnownQuota.has_value());
+    const auto path = home.path() / "sessions" / "rollout-local.jsonl";
+    const auto now = std::time(nullptr);
+    writeCodexRolloutFile(path, 20.0, now, now + 3600);
+    CHECK(read().state == ProviderState::Live);
+    REQUIRE(std::filesystem::remove(path));
+    const auto missing = read();
+    CHECK(missing.state == ProviderState::Offline);
+    REQUIRE(missing.lastKnownQuota.has_value());
+    REQUIRE(missing.lastKnownQuota->quotas.size() == 1);
+    CHECK(missing.lastKnownQuota->quotas.front().remaining == 80);
+    app.shutdown();
+}
+
 TEST_CASE("AppController classifies Codex quota freshness from the rollout observation time",
           "[app][runtime][openai][codex][quota_freshness]") {
     requireSqlite();

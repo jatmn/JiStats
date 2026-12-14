@@ -3859,6 +3859,7 @@ public:
         // Subset of fetchedProviderKeys whose result came from a direct provider API.
         std::set<std::string> providerApiKeys;
         bool deferNewSubscriptions = false;
+        bool hadLocalCodexReading = false;
     };
 
     struct StagedConnectivity {
@@ -4273,7 +4274,12 @@ public:
         if (!provider->hasDirectQuotaApiConfigured()) {
             directApiQuotaPollStates.erase(provider->getProviderKey());
             refresh.fetchedProviderKeys.insert(provider->getProviderKey());
-            return provider->fetchQuota();
+            auto response = provider->fetchQuota();
+            // Missing files are a setup condition only until this runtime account
+            // has reported quota. A lost source must enter normal offline recovery.
+            if (provider->getProviderKey() == "openai" && refresh.hadLocalCodexReading && !response.success)
+                response.unavailable = false;
+            return response;
         }
 
         const std::string throttleKey = provider->directQuotaApiThrottleKey().empty()
@@ -7345,6 +7351,16 @@ public:
             importEnabledLocalProviderActivity(preferences);
         }
         QuotaRefresh refresh{++quotaRefreshGeneration, {}, {}};
+        refresh.hadLocalCodexReading = std::any_of(
+            currentViewModel.providers.begin(), currentViewModel.providers.end(), [](const ProviderStatus& provider) {
+                if (!provider.isEnabled || provider.providerKey != "openai" ||
+                    provider.accountId != runtimeTrackingAccountKey("openai"))
+                    return false;
+                const auto& readings = provider.lastKnownQuota ? provider.lastKnownQuota->quotas : provider.quotas;
+                return std::any_of(readings.begin(), readings.end(), [](const QuotaInfo& quota) {
+                    return quota.providerSurface == "openai_subscription_codex_local";
+                });
+            });
         DashboardViewModel viewModel = buildDashboardViewModel(now, refresh);
         if (exitRequested.load()) {
             return preferences;
