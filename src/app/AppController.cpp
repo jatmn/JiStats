@@ -7611,6 +7611,14 @@ std::string AppController::getStartupWarning() const {
            "Restart JiStats to create a fresh database.";
 }
 
+std::string AppController::captureClaudeStatusLine(const std::string& input) {
+    StorageService storage;
+    if (!storage.openDefaultReadOnly() ||
+        !SettingsService(storage).getBool(preference_keys::CLAUDE_CODE_ENABLED).value_or(false))
+        return "Claude tracking disabled";
+    return ClaudeCodeAdapter::captureStatusLine(input);
+}
+
 bool AppController::init(bool launchInBackground) {
     if (pImpl->initialized) {
         return true;

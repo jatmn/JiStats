@@ -4,6 +4,8 @@ Record completed work, the revision and evidence, and any remaining verification
 
 ## Handoffs
 
+- [PR #161](https://github.com/jatmn/JiStats/pull/161) follow-up. The Claude command checks the saved toggle through a read-only connection. An empty update leaves the previous observation intact until expiry. The tray menu reads status without waiting for icon registration. Regression coverage includes a missing database, consent changes, expiry and a menu request during an icon update.
+
 - The dashboard now opens provider setup directly, hides empty charts and activity, and shows both reported Codex windows. Provider Details and History keep source labels. The visible dashboard refreshes once per minute. Rollout quota reads stream JSONL and skip model-specific limits. Refresh reuses the 30-minute total and skips unused provider breakdown queries. Cached readings keep their account identity. The tray restores its icon after Explorer restarts and routes Settings to the preferences window. [Issue #112](https://github.com/jatmn/JiStats/issues/112)
 - Synthetic Wine runs exercised first launch, settings navigation, Claude and Codex percentages, reset times, history and tray recovery. The two Kimi credential rotation tests encounter the same Windows permission failures on unchanged main under Wine. Native Windows CI, live account validation and Windows 11 desktop release checks remain separate.
 

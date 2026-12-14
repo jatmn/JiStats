@@ -17,9 +17,9 @@ Claude Code can send JiStats its [status line](https://code.claude.com/docs/en/s
 }
 ```
 
-The command prints remaining percentages and writes only the [approved fields](local-redaction.md#claude-appendix) to `jistats-limits.json` beside the stats cache. It runs independently when invoked, even while JiStats is closed. Remove the command to stop producing this file. Turning off Claude Code in JiStats stops collection by the dashboard. JiStats never edits Claude settings.
+The command prints remaining percentages and writes only the [approved fields](local-redaction.md#claude-appendix) to `jistats-limits.json` beside the stats cache. The command checks the saved Claude Code toggle each time, even when the dashboard is closed. If tracking is off or the setting cannot be read, the command leaves the file untouched. Remove the command from Claude Code to stop invoking JiStats. JiStats never edits Claude settings.
 
-Only reported five-hour and seven-day windows qualify. A missing reading does not imply a full balance. The timestamp records when the reported values last changed. Claude Code may reuse earlier data. Use a separate `CLAUDE_CONFIG_DIR` per profile and point both applications at the same directory. The status line does not identify the account. Activity counters remain the fallback when no usable limit is available.
+Only reported five-hour and seven-day windows qualify. If an update has no usable windows, the dashboard keeps the last reading with its original timestamp until the reported reset. The command prints `Claude quota unavailable` for that update. The timestamp records when the reported values last changed. Claude Code may reuse earlier data. Use a separate `CLAUDE_CONFIG_DIR` per profile and point both applications at the same directory. The status line does not identify the account. Activity counters remain the fallback when no usable limit is available.
 
 ### Local activity
 

@@ -8111,6 +8111,38 @@ TEST_CASE("Claude status line keeps subscription windows separate from local act
     REQUIRE(weekly.success);
     CHECK(weekly.windowType == "weekly");
     CHECK(weekly.secondaryLimit == 0);
-    CHECK(ClaudeCodeAdapter::captureStatusLine("{}") == "Claude quota unavailable");
+    for (const auto* missing : {"{}", R"({"rate_limits":{"five_hour":{"used_percentage":123,"resets_at":1}}})"}) {
+        CHECK(ClaudeCodeAdapter::captureStatusLine(missing) == "Claude quota unavailable");
+        const auto retained = adapter->fetchQuota();
+        REQUIRE(retained.success);
+        CHECK(retained.remaining == weekly.remaining);
+        CHECK(retained.windowEnd == weekly.windowEnd);
+        CHECK(retained.snapshotTime == weekly.snapshotTime);
+    }
+    std::ofstream(home.path() / "jistats-limits.json")
+        << R"({"observed_at":1,"seven_day":{"used_percentage":80,"resets_at":2}})";
     CHECK_FALSE(adapter->fetchQuota().success);
+}
+
+TEST_CASE("Claude command writes only while saved tracking is enabled", "[app][claude][preferences]") {
+    requireSqlite();
+    TempTestDirectory home("jistats_claude_consent");
+    ScopedEnvironmentVariable local("LOCALAPPDATA", home.path().string());
+    ScopedEnvironmentVariable config("CLAUDE_CONFIG_DIR", home.path().string());
+    const auto path = home.path() / "jistats-limits.json";
+    const auto input = R"({"rate_limits":{"five_hour":{"used_percentage":37,"resets_at":)" +
+                       std::to_string(std::time(nullptr) + 3600) + "}}}";
+    CHECK(AppController::captureClaudeStatusLine(input) == "Claude tracking disabled");
+    CHECK_FALSE(std::filesystem::exists(home.path() / "JiStats"));
+    StorageService storage;
+    REQUIRE(storage.init());
+    SettingsService settings(storage);
+    CHECK(AppController::captureClaudeStatusLine(input) == "Claude tracking disabled");
+    CHECK_FALSE(std::filesystem::exists(path));
+    REQUIRE(settings.setBool("runtime.claude_code_enabled", true));
+    CHECK(AppController::captureClaudeStatusLine(input) == "5h 63% left");
+    REQUIRE(std::filesystem::remove(path));
+    REQUIRE(settings.setBool("runtime.claude_code_enabled", false));
+    CHECK(AppController::captureClaudeStatusLine(input) == "Claude tracking disabled");
+    CHECK_FALSE(std::filesystem::exists(path));
 }

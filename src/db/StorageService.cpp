@@ -54,7 +54,7 @@ std::filesystem::path getExecutableDirectory() {
     return {};
 }
 
-std::filesystem::path resolveDefaultDataDirectory() {
+std::filesystem::path resolveDefaultDataDirectory(bool allowWorkingDirectory = true) {
 #ifdef _WIN32
     char* localAppData = nullptr;
     std::size_t localAppDataLength = 0;
@@ -66,7 +66,7 @@ std::filesystem::path resolveDefaultDataDirectory() {
         }
     }
 #endif
-    return std::filesystem::current_path();
+    return allowWorkingDirectory ? std::filesystem::current_path() : std::filesystem::path{};
 }
 
 bool shouldRedirectToStableDefaultPath(const std::string& dbPath) {
@@ -481,6 +481,20 @@ StorageService::StorageService() : pImpl(std::make_unique<Impl>()) {
 
 StorageService::~StorageService() {
     close();
+}
+
+bool StorageService::openDefaultReadOnly() {
+#if defined(JISTATS_USE_SYSTEM_SQLITE) || defined(JISTATS_HAS_SQLITE)
+    // A CLI invocation can run in any project. Never trust its working directory for consent.
+    const auto directory = resolveDefaultDataDirectory(false);
+    if (isOpen() || !directory.is_absolute())
+        return false;
+    pImpl->dbPath = (directory / DEFAULT_DB_FILENAME).string();
+    if (sqlite3_open_v2(pImpl->dbPath.c_str(), &pImpl->db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK)
+        return true;
+    close();
+#endif
+    return false;
 }
 
 bool StorageService::init(const std::string& dbPath) {

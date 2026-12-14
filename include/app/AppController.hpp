@@ -35,6 +35,9 @@ public:
     AppController();
     ~AppController();
 
+    // Status line commands run without starting the desktop runtime.
+    static std::string captureClaudeStatusLine(const std::string& input);
+
     // Initialize the application
     bool init(bool launchInBackground = false);
 

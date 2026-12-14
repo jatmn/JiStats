@@ -216,7 +216,7 @@ std::string ClaudeCodeAdapter::captureStatusLine(const std::string& input) {
         return {};
     const auto path = std::filesystem::path(stats).parent_path() / limitsFileName;
     if (label.empty())
-        label = "Claude quota unavailable";
+        return "Claude quota unavailable";
     // Repainting a status line is not evidence of a new quota observation.
     const auto previous = readLimitsFile(path);
     JsonValue saved;

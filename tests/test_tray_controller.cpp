@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <array>
+#include <future>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -373,4 +374,32 @@ TEST_CASE("TrayController restores only a visible icon after taskbar recreation"
     SendMessageW(window, created, 0, 0);
     CHECK(added.size() == 3);
     CHECK_FALSE(tray.isAvailable());
+}
+
+TEST_CASE("Tray menu reads the current status during a shell update", "[tray][recovery]") {
+    using Op = TrayController::TestOperation;
+    std::promise<void> updating;
+    std::promise<TrayStatus> shown;
+    auto menu = shown.get_future();
+    bool responsive = false;
+    ScopedTrayTestHandler handler(
+        [&](Op op, TrayStatus status, const std::string&, std::string&) -> std::optional<bool> {
+            if (op == Op::CreateMessageWindow)
+                return std::nullopt;
+            if (op == Op::UpdateIcon) {
+                updating.set_value();
+                responsive = menu.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+            }
+            if (op == Op::ShowContextMenu)
+                shown.set_value(status);
+            return true;
+        });
+    TrayController tray;
+    REQUIRE(tray.init());
+    auto worker = std::async(std::launch::async, [&] { tray.setState(TrayStatus::Offline, "Disconnected"); });
+    REQUIRE(updating.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    tray.showMenu();
+    worker.get();
+    REQUIRE(responsive);
+    CHECK(menu.get() == TrayStatus::Offline);
 }

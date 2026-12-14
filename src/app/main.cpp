@@ -1,6 +1,5 @@
 #include "app/AppController.hpp"
 #include "core/Logger.hpp"
-#include "providers/claude/ClaudeCodeAdapter.hpp"
 #include "providers/minimax/MiniMaxLiveCapture.hpp"
 
 #include <algorithm>
@@ -120,7 +119,7 @@ int runClaudeStatusLine() {
             return 1;
         input.append(chunk, count);
     }
-    auto result = JiStats::ClaudeCodeAdapter::captureStatusLine(input);
+    auto result = JiStats::AppController::captureClaudeStatusLine(input);
     if (result.empty())
         return 1;
     result += "\n";

@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <commctrl.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -58,7 +59,8 @@ public:
     bool restoreDeferred = false; // Tray thread only.
     const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     static constexpr UINT_PTR restoreTimer = 1;
-    TrayStatus currentStatus = TrayStatus::Normal;
+    // The tray thread must never wait on a shell call while assembling the menu.
+    std::atomic<TrayStatus> currentStatus{TrayStatus::Normal};
     std::string tooltip = "JiStats";
     std::string lastError;
 
@@ -255,13 +257,11 @@ public:
     }
 
     void showContextMenu() {
+        const auto menuStatus = currentStatus.load();
 #ifdef JISTATS_ENABLE_TEST_HOOKS
         std::string seamError;
-        const std::optional<bool> seamResult = runTestOperation(
-            TrayController::TestOperation::ShowContextMenu,
-            currentStatus,
-            tooltip,
-            seamError);
+        const std::optional<bool> seamResult =
+            runTestOperation(TrayController::TestOperation::ShowContextMenu, menuStatus, {}, seamError);
         if (seamResult.has_value()) {
             if (!seamResult.value()) {
                 lastError = seamError.empty() ? "Failed to show context menu (test seam)" : seamError;
@@ -283,12 +283,7 @@ public:
             return;
         }
         AppendMenuW(hMenu, MF_STRING, ID_TRAY_SHOW_DASHBOARD, L"Open dashboard");
-        bool offline = false;
-        {
-            std::lock_guard<std::mutex> lock(iconMutex);
-            offline = currentStatus == TrayStatus::Offline;
-        }
-        if (offline) {
+        if (menuStatus == TrayStatus::Offline) {
             if (onRetryNow) {
                 AppendMenuW(hMenu, MF_STRING, ID_TRAY_RETRY_NOW, L"Retry Now");
             }
