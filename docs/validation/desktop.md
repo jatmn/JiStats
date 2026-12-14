@@ -29,7 +29,7 @@ SELECT
     EXISTS(SELECT 1 FROM providers WHERE provider_key = 'kimi') AS has_kimi_provider;
 ```
 
-Record all three results. The current [embedded migrations](../reference/storage.md#migration-behavior) end at version `20`. Both existence checks must return `1`. Confirm that `PRAGMA integrity_check` returns `ok` and `PRAGMA foreign_key_check` returns no rows.
+Record all five results, including the integrity check output and the number of foreign-key violations. The current [embedded migrations](../reference/storage.md#migration-behavior) end at version `20`. Both existence checks must return `1`. Confirm that `PRAGMA integrity_check` returns `ok` and `PRAGMA foreign_key_check` returns no rows.
 
 ## Taskbar checks
 

@@ -382,6 +382,7 @@ struct UsageProgressSummary {
     std::string secondaryWindowLabel;
     bool expired = false;
     bool secondaryExpired = false;
+    std::time_t nextReset = 0;
     std::string label;
     std::string detail;
     std::string status;
@@ -972,14 +973,17 @@ void setListViewItemText(HWND listView, int rowIndex, int columnIndex, const std
 bool isSubscriptionProvider(const ProviderStatus& provider) {
     const auto& key = provider.providerKey;
     return key == "openai" || key == "minimax" || key == "kimi" || key == "grok" || key == "cursor" ||
-           (key == "claude_code" && provider.quotaSource == "claude_subscription_statusline");
+           key == "claude_code";
 }
 
 bool isSubscriptionQuota(const ProviderStatus& provider, const QuotaInfo& quota) {
+    // A failed Claude read can have no current source. Only a real status-line
+    // reading is eligible, including when it comes from lastKnownQuota.
+    if (provider.providerKey == "claude_code")
+        return quota.providerSurface == "claude_subscription_statusline";
     return isOpenAISubscriptionQuota(provider, quota) || isKimiSubscriptionQuota(provider, quota) ||
            isMiniMaxCodingPlanQuota(provider, quota) || isMiniMaxTokenPlanQuota(provider, quota) ||
-           quota.providerSurface == "claude_subscription_statusline" || isExternalSubscriptionQuota(quota) ||
-           quota.providerSurface.empty();
+           isExternalSubscriptionQuota(quota) || quota.providerSurface.empty();
 }
 
 std::string quotaResetLabel(std::time_t reset, std::time_t now) {
@@ -1007,9 +1011,9 @@ std::string quotaStatusLabel(const ProviderStatus& provider, const QuotaInfo& qu
                                                  : providerStateLabel(provider.state) + " / " + stamp;
 }
 
-std::vector<UsageProgressSummary> buildUsageProgressSummaries(const DashboardViewModel& model) {
+std::vector<UsageProgressSummary> buildUsageProgressSummaries(const DashboardViewModel& model,
+                                                              std::time_t now = std::time(nullptr)) {
     std::vector<UsageProgressSummary> summaries;
-    const auto now = std::time(nullptr);
     std::map<std::string, int> providerCounts;
     for (const auto& provider : model.providers) {
         if (!provider.isEnabled || !isSubscriptionProvider(provider))
@@ -1040,34 +1044,43 @@ std::vector<UsageProgressSummary> buildUsageProgressSummaries(const DashboardVie
             summary.percentage = static_cast<int>(std::clamp(quota.remainingPercentage, 0.0, 100.0) + 0.5);
             summary.expired = quota.windowResetAt > 0 && quota.windowResetAt <= now;
             summary.windowLabel = quotaWindowLabel(provider, quota, quota.windowType);
-            summary.overlayText = summary.windowLabel + ": " + formatPercentageLabel(summary.percentage) + " remaining";
+            const auto suffix = summary.expired ? " last reading" : " remaining";
+            if (quota.windowResetAt > now)
+                summary.nextReset = quota.windowResetAt;
+            summary.overlayText = summary.windowLabel + ": " + formatPercentageLabel(summary.percentage) + suffix;
             summary.resetText = quotaResetLabel(quota.windowResetAt, now);
 
             std::ostringstream detail;
-            detail << formatPercentageLabel(quota.remainingPercentage) << " remaining";
+            detail << formatPercentageLabel(quota.remainingPercentage) << suffix;
             if (isMiniMaxCodingPlanQuota(provider, quota) || isMiniMaxTokenPlanQuota(provider, quota)) {
                 const char* units = isMiniMaxCodingPlanQuota(provider, quota) ? "prompts" : "tokens";
                 detail << " (" << formatNumber(quota.remaining) << " of " << formatNumber(quota.limit) << " " << units
-                       << " left)";
+                       << (summary.expired ? ")" : " left)");
             }
             if (quota.windowResetAt > 0) {
-                detail << " (resets " << formatResetTimeLabel(quota.windowResetAt) << ")";
+                detail << (summary.expired ? " (reset " : " (resets ") << formatResetTimeLabel(quota.windowResetAt)
+                       << ")";
             }
             if (isPairedSubscriptionQuotaSummary(provider, quota)) {
                 summary.secondaryPercentage =
                     static_cast<int>(std::clamp(quota.secondaryRemainingPercentage, 0.0, 100.0) + 0.5);
                 summary.secondaryExpired = quota.secondaryWindowResetAt > 0 && quota.secondaryWindowResetAt <= now;
+                const auto secondarySuffix = summary.secondaryExpired ? " last reading" : " remaining";
+                if (quota.secondaryWindowResetAt > now &&
+                    (!summary.nextReset || quota.secondaryWindowResetAt < summary.nextReset))
+                    summary.nextReset = quota.secondaryWindowResetAt;
                 summary.secondaryWindowLabel = quotaWindowLabel(provider, quota, quota.secondaryWindowType, true);
                 summary.secondaryOverlayText = summary.secondaryWindowLabel + ": " +
-                                               formatPercentageLabel(summary.secondaryPercentage) + " remaining";
+                                               formatPercentageLabel(summary.secondaryPercentage) + secondarySuffix;
                 summary.secondaryResetText = quotaResetLabel(quota.secondaryWindowResetAt, now);
                 detail << " | "
                        << (quota.secondaryWindowType == "weekly"
                                ? "Weekly"
                                : quotaWindowLabel(provider, quota, quota.secondaryWindowType, true))
-                       << " " << formatPercentageLabel(quota.secondaryRemainingPercentage) << " remaining";
+                       << " " << formatPercentageLabel(quota.secondaryRemainingPercentage) << secondarySuffix;
                 if (quota.secondaryWindowResetAt > 0) {
-                    detail << " (resets " << formatResetTimeLabel(quota.secondaryWindowResetAt) << ")";
+                    detail << (summary.secondaryExpired ? " (reset " : " (resets ")
+                           << formatResetTimeLabel(quota.secondaryWindowResetAt) << ")";
                 }
             }
             detail << "\r\nSource: " << quotaSourceLabel(quota);
@@ -1402,6 +1415,7 @@ public:
     static constexpr int kShellDialogCloseButtonId = 1105;
     static constexpr int kUsageBarBaseId = 1200;
     static constexpr UINT_PTR kDashboardChartRefreshTimerId = 1300;
+    static constexpr UINT_PTR kQuotaResetTimerId = 1301;
     static constexpr UINT kDashboardChartRefreshIntervalMs = 60 * 1000;
     static constexpr int kClaudeStatusLineEntryId = 1125;
     static constexpr int kDefaultWidth = 940;
@@ -4050,7 +4064,9 @@ public:
     }
 
     bool syncUsageProgress(const DashboardViewModel& model) {
-        const auto summaries = buildUsageProgressSummaries(model);
+        const auto now = std::time(nullptr);
+        const auto summaries = buildUsageProgressSummaries(model, now);
+        std::time_t nextReset = 0;
         ensureUsageRows(summaries.size());
         const size_t previousCount = quotaRowCount;
         quotaRowCount = std::min(summaries.size(), usageRows.size());
@@ -4067,6 +4083,8 @@ public:
         for (size_t index = 0; index < quotaRowCount; ++index) {
             auto& row = usageRows[index];
             const auto& summary = summaries[index];
+            if (summary.nextReset && (!nextReset || summary.nextReset < nextReset))
+                nextReset = summary.nextReset;
             setWindowText(row.label, summary.label);
             setWindowText(row.status, summary.status);
             row.windowLabel = utf8ToWide(summary.windowLabel + (summary.expired ? " last reading" : " remaining"));
@@ -4091,6 +4109,13 @@ public:
             caption += L"\r\n" + row.detailTooltipText;
             setWindowText(row.bar, caption);
             InvalidateRect(row.bar, nullptr, FALSE);
+        }
+        // Refresh only the displayed countdowns. No provider fetch or history write.
+        if (nextReset > now && IsWindowVisible(window)) {
+            const auto seconds = std::min<std::time_t>(60, nextReset - now);
+            SetTimer(window, kQuotaResetTimerId, static_cast<UINT>(seconds * 1000), nullptr);
+        } else {
+            KillTimer(window, kQuotaResetTimerId);
         }
         return quotaRowCount != previousCount;
     }
@@ -5818,6 +5843,18 @@ public:
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
             }
         case WM_TIMER:
+            if (wParam == kQuotaResetTimerId) {
+                if (!IsWindowVisible(hwnd))
+                    return 0;
+                DashboardViewModel quotas;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    quotas.providers = viewModel.providers;
+                }
+                if (syncUsageProgress(quotas))
+                    layoutMainControls();
+                return 0;
+            }
             if (wParam == kDashboardChartRefreshTimerId) {
                 std::function<void()> callback;
                 {
@@ -5987,7 +6024,9 @@ public:
             }
                 if (wParam) {
                     SetTimer(hwnd, kDashboardChartRefreshTimerId, kDashboardChartRefreshIntervalMs, nullptr);
+                    requestViewModelSync();
                 } else {
+                    KillTimer(hwnd, kQuotaResetTimerId);
                     KillTimer(hwnd, kDashboardChartRefreshTimerId);
                     dismissUsageTooltip();
                 }
@@ -6019,6 +6058,7 @@ public:
                 persistMainWindowPlacement(hwnd);
             }
             KillTimer(hwnd, kDashboardChartRefreshTimerId);
+            KillTimer(hwnd, kQuotaResetTimerId);
             dismissUsageTooltip();
             if (usageTooltip != nullptr && IsWindow(usageTooltip)) {
                 DestroyWindow(usageTooltip);

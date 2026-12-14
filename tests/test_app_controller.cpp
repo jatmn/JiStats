@@ -4057,7 +4057,18 @@ TEST_CASE("An empty Codex folder changes from setup to offline only after observ
     const auto now = std::time(nullptr);
     writeCodexRolloutFile(path, 20.0, now, now + 3600);
     CHECK(read().state == ProviderState::Live);
+    const bool toggle = GENERATE(false, true);
+    auto preferences = app.getDashboardViewModelForTesting().preferences;
+    if (toggle) {
+        preferences.openaiSubscriptionTrackingEnabled = false;
+        app.applyDashboardPreferencesForTesting(preferences);
+        CHECK_FALSE(findProviderStatus(app.getDashboardViewModelForTesting(), "openai"));
+    }
     REQUIRE(std::filesystem::remove(path));
+    if (toggle) {
+        preferences.openaiSubscriptionTrackingEnabled = true;
+        app.applyDashboardPreferencesForTesting(preferences);
+    }
     const auto missing = read();
     CHECK(missing.state == ProviderState::Offline);
     REQUIRE(missing.lastKnownQuota.has_value());
@@ -4228,7 +4239,7 @@ TEST_CASE("AppController displays and saves one Codex allowance per observed win
     const auto isCodexSummary = [](const DashboardSummaryItem& item) { return item.label == "ChatGPT / Codex"; };
     REQUIRE(std::count_if(summaries.begin(), summaries.end(), isCodexSummary) == 1);
     const auto summary = std::find_if(summaries.begin(), summaries.end(), isCodexSummary);
-    CHECK(summary->badge == (paired ? "5-hour: 94% remaining" : "7-day: 94% remaining"));
+    CHECK(summary->badge == (paired ? "5-hour: 94% last reading" : "7-day: 94% remaining"));
     CHECK(summary->secondaryBadge == (paired ? "7-day: 94% remaining" : ""));
     app.shutdown();
 
@@ -5740,22 +5751,11 @@ TEST_CASE("AppController normalizes quota fields and dashboard summaries to rema
     TempTestDatabase dbPath;
     seedAllProviderTrackingEnabled(dbPath.path());
     const std::time_t now = std::time(nullptr);
-    auto openaiProvider = makeCurrentQuotaProvider(
-        "openai",
-        "OpenAI",
-        25,
-        100,
-        now,
-        "interval",
-        "openai_subscription_codex_local");
-    auto minimaxProvider = makeCurrentQuotaProvider(
-        "minimax",
-        "MiniMax",
-        42000,
-        100000,
-        now,
-        "interval",
-        "minimax_subscription_coding_plan");
+    auto codex = makeQuotaResponse(now, 25, 100, "interval", "openai_subscription_codex_local");
+    auto minimax = makeQuotaResponse(now, 42000, 100000, "interval", "minimax_subscription_coding_plan");
+    codex.windowEnd = minimax.windowEnd = now + 3600;
+    auto openaiProvider = makeQuotaProvider("openai", "OpenAI", codex, now);
+    auto minimaxProvider = makeQuotaProvider("minimax", "MiniMax", minimax, now);
     auto providerManager = makeProviderManager({openaiProvider, minimaxProvider});
 
     AppController app;
@@ -6481,6 +6481,7 @@ TEST_CASE("AppController prefers explicit MiniMax remaining values without regre
 
     QuotaResponse minimaxQuota =
         makeQuotaResponse(now, 992, 1000, "interval", "minimax_subscription_coding_plan");
+    minimaxQuota.windowEnd = now + 3600;
     minimaxQuota.remaining = 992;
     auto minimaxProvider = makeQuotaProvider("minimax", "MiniMax", minimaxQuota, now);
 
@@ -8480,6 +8481,22 @@ TEST_CASE("Claude status line keeps subscription windows separate from local act
     CHECK(ClaudeCodeAdapter::captureStatusLine(input, first) == "5h 66% left | 7d 20% left");
     app.refreshRuntimeForTesting();
     app.refreshRuntimeForTesting();
+    const auto limits = home.path() / "jistats-limits.json";
+    const auto backup = home.path() / "saved.json";
+    std::filesystem::rename(limits, backup);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        app.refreshRuntimeForTesting();
+        const auto view = app.getDashboardViewModelForTesting();
+        const auto* offline = findProviderStatus(view, "claude_code");
+        REQUIRE(offline);
+        CHECK(offline->state == ProviderState::Offline);
+        REQUIRE(offline->lastKnownQuota);
+        const auto last = findUsageSummary(app.getDashboardUsageProgressSummariesForTesting(), "Claude Code");
+        REQUIRE(last);
+        CHECK(last->percentage == 66);
+        CHECK(last->secondaryPercentage == 20);
+    }
+    std::filesystem::rename(backup, limits);
     app.shutdown();
     StorageService storage;
     REQUIRE(storage.init(db.path()));

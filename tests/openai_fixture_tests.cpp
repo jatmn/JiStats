@@ -8,10 +8,12 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include <windows.h>
+#include <sddl.h>
 
 #include "providers/openai/OpenAIAdapter.hpp"
 #include "../src/providers/openai/CodexAccount.hpp"
@@ -436,6 +438,44 @@ TEST_CASE("OpenAI Codex rollout directory parsing rejects missing directories", 
 
     REQUIRE_FALSE(snapshot.success);
     REQUIRE(snapshot.error == "Codex rollout directory does not exist");
+}
+
+TEST_CASE("Codex distinguishes inaccessible subdirectories from empty sessions", "[openai][codex][rollout_access]") {
+    TempFixtureDirectory home;
+    ScopedEnvironmentVariable codexHome("CODEX_HOME", home.path().string());
+    ScopedEnvironmentVariable localOnly("JISTATS_CODEX_EXE", "");
+    const auto sessions = home.path() / "sessions";
+    REQUIRE(std::filesystem::create_directory(sessions));
+    const auto denied = sessions / "denied";
+    REQUIRE(std::filesystem::create_directory(denied));
+    // Keep the handle open so the original permissions can be restored even when
+    // opening the directory by name is denied.
+    const auto handle =
+        CreateFileW(denied.c_str(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    REQUIRE(handle != INVALID_HANDLE_VALUE);
+    const std::unique_ptr<void, decltype(&CloseHandle)> directory(handle, CloseHandle);
+    DWORD size = 0;
+    GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, nullptr, 0, &size);
+    REQUIRE(size > 0);
+    std::vector<unsigned char> original(size);
+    REQUIRE(GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, original.data(), size, &size));
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    REQUIRE(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(D;;0x1;;;WD)(A;;FA;;;OW)", SDDL_REVISION_1,
+                                                                 &descriptor, nullptr));
+    const std::unique_ptr<void, decltype(&LocalFree)> security(descriptor, LocalFree);
+    REQUIRE(SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, descriptor));
+    OpenAIAdapter adapter;
+    const auto failed = adapter.fetchQuota();
+    home.makeFile("sessions/accessible/rollout-test.jsonl",
+                  R"({"rateLimits":{"primary":{"usedPercent":5,"windowDurationMins":300,"resetsAt":2000000000}}})");
+    const auto readable = adapter.fetchQuota();
+    CHECK_FALSE(failed.success);
+    CHECK_FALSE(failed.unavailable);
+    CHECK_THAT(failed.error, Catch::Matchers::ContainsSubstring("Cannot access"));
+    CHECK(readable.success);
+    CHECK(readable.remaining == 95);
+    REQUIRE(SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, original.data()));
 }
 
 TEST_CASE("OpenAI Codex rollout directory parsing reports malformed snapshot diagnostics", "[openai][fixtures][codex]") {
