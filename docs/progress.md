@@ -4,6 +4,8 @@ Record completed work, the revision and evidence, and any remaining verification
 
 ## Handoffs
 
+- [Windows shard 2 on 3333cde](https://github.com/jatmn/JiStats/actions/runs/49324513496/job/151777737540) exposed a fixture race in `WinHTTP requests report the configured receive timeout` in `tests/test_kimi_adapter.cpp`. Both requests received HTTP 200 when the fixture sent headers at nine seconds. With a silent connection, [WinHTTP can take another receive interval to report a header timeout](https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags#winhttp_option_receive_response_timeout). The fixture now stays silent until teardown and fails after 15 seconds if the client ignores the five-second setting. GET and POST must still report the receive timeout. Production timeouts are unchanged.
+
 - [PR #161](https://github.com/jatmn/JiStats/pull/161) review follow-up. Status commands coordinate with preference writes and preserve the observation time for each reported Claude window. The [local allowlist](providers/local-redaction.md#claude-appendix) covers only quota values, resets and timestamps. Startup restores unexpired Codex windows per account and honors a queued Settings request.
 
 - [PR #161](https://github.com/jatmn/JiStats/pull/161) follow-up. The Claude command checks the saved toggle through a read-only connection. An empty update leaves the previous observation intact until expiry. The tray menu reads status without waiting for icon registration. Regression coverage includes a missing database, consent changes, expiry and a menu request during an icon update.

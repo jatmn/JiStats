@@ -150,7 +150,7 @@ struct ExpectedHttpExchange {
     int statusCode = 200;
     std::string body;
     std::string contentType = "application/json";
-    std::chrono::milliseconds responseDelay{0};
+    std::chrono::milliseconds silenceLimit{0};
 };
 
 class LocalHttpSequenceServer {
@@ -214,11 +214,6 @@ public:
     std::string failure() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return failure_;
-    }
-
-    bool responseStarted() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return responseStarted_;
     }
 
 private:
@@ -298,12 +293,14 @@ private:
                 if (failure_.empty() && requestLine.rfind(expectedPrefix, 0) != 0) {
                     failure_ = "unexpected request line: " + requestLine;
                 }
-                if (exchanges_[index].responseDelay.count() > 0 &&
-                    responseWait_.wait_for(lock, exchanges_[index].responseDelay, [this] { return stopping_; })) {
+                const auto silenceLimit = exchanges_[index].silenceLimit;
+                if (silenceLimit.count() > 0) {
+                    if (!responseWait_.wait_for(lock, silenceLimit, [this] { return stopping_; }) && failure_.empty()) {
+                        failure_ = "client did not time out while the server withheld headers";
+                    }
                     closesocket(client);
                     return;
                 }
-                responseStarted_ = true;
             }
 
             std::ostringstream response;
@@ -325,7 +322,6 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable responseWait_;
     std::size_t handledRequestCount_ = 0;
-    bool responseStarted_ = false;
     bool stopping_ = false;
     std::string failure_;
 };
@@ -376,38 +372,33 @@ std::vector<ExpectedHttpExchange> kimiRefreshSequence() {
 
 TEST_CASE("WinHTTP requests report the configured receive timeout", "[http][timeout]") {
     constexpr unsigned int timeoutMs = 5000;
-    constexpr auto withheldResponse = std::chrono::seconds(9);
+    // With no incoming bytes, WinHTTP can take another receive interval to report
+    // a header timeout. Stay silent until teardown, with a guard below the 30 s default.
+    constexpr auto silenceLimit = 3 * std::chrono::milliseconds(timeoutMs);
     ScopedWinsock winsock;
-    LocalHttpSequenceServer getServer({{"GET", "/slow", 200, "{}", "application/json", withheldResponse}});
-    LocalHttpSequenceServer postServer({{"POST", "/slow", 200, "{}", "application/json", withheldResponse}});
+    LocalHttpSequenceServer getServer({{"GET", "/slow", 200, "{}", "application/json", silenceLimit}});
+    LocalHttpSequenceServer postServer({{"POST", "/slow", 200, "{}", "application/json", silenceLimit}});
     HttpClient getClient;
     HttpClient postClient;
     getClient.setTimeout(timeoutMs);
     postClient.setTimeout(timeoutMs);
 
-    bool getResponseStarted = false;
-    auto get = std::async(std::launch::async, [&]() {
-        auto response = getClient.get(getServer.baseUrl() + "/slow");
-        getResponseStarted = getServer.responseStarted();
-        return response;
-    });
+    auto get = std::async(std::launch::async, [&]() { return getClient.get(getServer.baseUrl() + "/slow"); });
     const auto postResponse = postClient.post(postServer.baseUrl() + "/slow", "{}");
-    const bool postResponseStarted = postServer.responseStarted();
     const auto getResponse = get.get();
 
     const auto checkTimeout = [](const char* method, const LocalHttpSequenceServer& server, const HttpClient& client,
-                                 const HttpResponse& response, bool responseStarted) {
+                                 const HttpResponse& response) {
         CAPTURE(method);
         CHECK(server.handledRequestCount() == 1);
         CHECK(server.failure().empty());
-        CHECK_FALSE(responseStarted);
         CHECK_FALSE(response.success);
         CHECK(response.statusCode == 0);
         CHECK(response.error == "Failed to receive response: request timed out");
         CHECK(client.getLastError() == response.error);
     };
-    checkTimeout("GET", getServer, getClient, getResponse, getResponseStarted);
-    checkTimeout("POST", postServer, postClient, postResponse, postResponseStarted);
+    checkTimeout("GET", getServer, getClient, getResponse);
+    checkTimeout("POST", postServer, postClient, postResponse);
 }
 
 TEST_CASE("Kimi parser reads bounded synthetic fixture snapshots", "[kimi][fixtures]") {
