@@ -662,8 +662,14 @@ QuotaResponse CodexAccount::mapLimits(const Reply& reply, std::time_t observed) 
             case Failure::Protocol:
                 quota.error = "Invalid Codex reply. Check the CLI version";
                 break;
+            case Failure::InvalidRequest:
+                quota.error = "Codex could not process the request. Check the CLI version";
+                break;
+            case Failure::Internal:
+                quota.error = "Internal Codex error. Retry shortly";
+                break;
             case Failure::Rejected:
-                quota.error = "Codex rejected the request. Check your ChatGPT sign-in";
+                quota.error = "Codex rejected the request";
                 break;
             case Failure::Unsupported:
                 quota.error = "Codex command unsupported. Update the CLI";

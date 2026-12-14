@@ -850,18 +850,39 @@ TEST_CASE("Codex account limits select account windows and discard unrelated fie
 TEST_CASE("Codex account errors distinguish failures without retaining server content", "[openai][codex][quota]") {
     using CodexAccount::Failure;
     const auto failure = GENERATE(Failure::InvalidPath, Failure::Launch, Failure::Disconnected, Failure::TimedOut,
-                                  Failure::Oversized, Failure::Protocol, Failure::Rejected, Failure::Unsupported);
+                                  Failure::Oversized, Failure::Protocol, Failure::InvalidRequest, Failure::Internal,
+                                  Failure::Rejected, Failure::Unsupported);
     const auto quota = CodexAccount::mapLimits(failure, 1800000000);
     CHECK_FALSE(quota.success);
     CHECK(quota.snapshotTime == 1800000000);
     CHECK(quota.providerSurface == "openai_subscription_codex_account");
     CHECK_FALSE(quota.error.empty());
     CHECK(quota.rawResponse.empty());
-    CHECK((quota.error.find("sign-in") != std::string::npos) == (failure == Failure::Rejected));
+    CHECK(quota.error.find("sign-in") == std::string::npos);
     const auto bad = CodexAccount::mapLimits(JsonValue(std::string("private")), 1800000000);
     CHECK_FALSE(bad.success);
     CHECK(bad.error.find("supported account limits") != std::string::npos);
     CHECK(bad.rawResponse.empty());
+}
+
+TEST_CASE("Codex classifies RPC errors by code without inferring sign-in status", "[openai][codex][quota]") {
+    const auto checkError = [](const std::string& code, const std::string& expected) {
+        CAPTURE(code);
+        JsonValue error;
+        REQUIRE(JsonParser::parse(R"({"message":"private","data":"private","code":)" + code + "}", error));
+        const auto quota = CodexAccount::mapLimits(CodexAccount::classifyRpcError(error), 1800000000);
+        CHECK_FALSE(quota.success);
+        CHECK(quota.rawResponse.empty());
+        CHECK(quota.error.find("private") == std::string::npos);
+        CHECK(quota.error.find("sign-in") == std::string::npos);
+        CHECK_THAT(quota.error, Catch::Matchers::ContainsSubstring(expected));
+    };
+    checkError("-32601", "unsupported");
+    for (const auto* code : {"-32700", "-32600", "-32602"})
+        checkError(code, "could not process the request");
+    checkError("-32603", "Internal Codex error");
+    checkError("-32099", "Codex rejected the request");
+    checkError(R"("-32603")", "Invalid Codex reply");
 }
 
 TEST_CASE("Codex account mode never executes a relative command or silently changes quota sources",

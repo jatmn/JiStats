@@ -62,13 +62,8 @@ Reply receiveResult(HANDLE output, int id, Clock::time_point deadline) {
             if (!requestId || !requestId->isNumber() || requestId->getNumber() != id || message.getMember("method"))
                 continue;
             const auto* result = message.getMember("result");
-            if (const auto* error = message.getMember("error")) {
-                // Only the numeric method-not-found code is meaningful here.
-                // Never surface the app server's message or data fields.
-                const auto* code = error->getMember("code");
-                return code && code->isNumber() && code->getNumber() == -32601 ? Failure::Unsupported
-                                                                               : Failure::Rejected;
-            }
+            if (const auto* error = message.getMember("error"))
+                return classifyRpcError(*error);
             if (!result || !result->isObject())
                 return Failure::Protocol;
             return *result;
@@ -78,6 +73,21 @@ Reply receiveResult(HANDLE output, int id, Clock::time_point deadline) {
     return budget ? Failure::TimedOut : Failure::Oversized;
 }
 } // namespace
+
+Failure classifyRpcError(const JsonValue& error) {
+    // Use only standard JSON-RPC codes. Server messages and data can contain private details.
+    const auto* code = error.getMember("code");
+    if (!code || !code->isNumber())
+        return Failure::Protocol;
+    const auto value = code->getNumber();
+    if (value == -32601)
+        return Failure::Unsupported;
+    if (value == -32700 || value == -32600 || value == -32602)
+        return Failure::InvalidRequest;
+    if (value == -32603)
+        return Failure::Internal;
+    return Failure::Rejected;
+}
 
 std::wstring configuredExecutable() {
     constexpr auto name = L"JISTATS_CODEX_EXE";
