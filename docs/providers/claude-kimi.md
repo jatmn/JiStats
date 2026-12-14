@@ -6,7 +6,7 @@ Both integrations are opt-in. Use [the local redaction contract](local-redaction
 
 ### Subscription limits
 
-Claude Code can send JiStats its [status line](https://code.claude.com/docs/en/statusline) JSON. Enable Claude Code in JiStats, then configure this command in Claude Code's user settings, substituting the absolute executable path. Keep the escaped double quotes around the path so folders with spaces work. Keep an existing status line by piping the same input to JiStats from your script and discarding its output.
+Claude Code can send JiStats its [status line](https://code.claude.com/docs/en/statusline) JSON. Open **Settings → Claude Code** and enable tracking. Copy the read-only `statusLine` property into the top-level object of Claude Code's user settings. JiStats uses its current executable path and leaves your settings file untouched. The following example shows the full object for a new file. Keep the escaped double quotes around the path so folders with spaces work. Keep an existing status line by piping the same input to JiStats from your script and discarding its output.
 
 ```json
 {

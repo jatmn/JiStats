@@ -21,7 +21,7 @@ If JiStats warns that it rejected a development database, exit JiStats. Move the
 
 ## Enable providers
 
-On first launch, choose a provider to open its settings. You can also use **File → Settings** at any time. All provider tracking toggles start off. **Overview** shows remaining quota, reset times, and freshness for enabled subscriptions. See the [provider matrix](capability-matrix.md) for setup.
+Open **Settings** and select a provider. Tracking starts off. **Overview** shows each subscription once a usable balance is available. Use **Provider Details** for connection status. See the [provider matrix](capability-matrix.md) for setup.
 
 ## View and export history
 

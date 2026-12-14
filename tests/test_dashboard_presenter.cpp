@@ -5,6 +5,7 @@
 #include <atomic>
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -20,6 +21,7 @@
 #include <sqlite3.h>
 #endif
 
+#include "core/JsonParser.hpp"
 #include "db/SettingsService.hpp"
 #include "db/StorageService.hpp"
 #include "gui/AnalysisPresenter.hpp"
@@ -133,10 +135,10 @@ DashboardViewModel makeQuotaViewModel() {
     openaiQuota.limit = 100;
     openaiQuota.remaining = 75;
     openaiQuota.remainingPercentage = 75.0;
-    openaiQuota.windowResetAt = 1776592800; // 2026-04-19 10:00 UTC
+    openaiQuota.windowResetAt = std::time(nullptr) + 3600;
     openaiQuota.secondaryWindowType = "weekly";
     openaiQuota.secondaryRemainingPercentage = 62.0;
-    openaiQuota.secondaryWindowResetAt = 1776816000; // 2026-04-22 00:00 UTC
+    openaiQuota.secondaryWindowResetAt = std::time(nullptr) + 86400;
     openaiQuota.providerSurface = "openai_subscription_codex_local";
     openai.quotas.push_back(openaiQuota);
 
@@ -154,7 +156,7 @@ DashboardViewModel makeQuotaViewModel() {
     minimaxQuota.limit = 1000;
     minimaxQuota.remaining = 200;
     minimaxQuota.remainingPercentage = 20.0;
-    minimaxQuota.windowResetAt = 1776592800;
+    minimaxQuota.windowResetAt = std::time(nullptr) + 3600;
     minimaxQuota.providerSurface = "minimax_subscription_coding_plan";
     minimax.quotas.push_back(minimaxQuota);
 
@@ -949,10 +951,10 @@ TEST_CASE("DashboardPresenter keeps all enabled quota accounts in Overview after
     }
     auto& lastQuota = model.providers.back().quotas.front();
     lastQuota.remainingPercentage = 39.0;
-    lastQuota.windowResetAt = 1776592800;
+    lastQuota.windowResetAt = std::time(nullptr) + 3600;
     lastQuota.secondaryWindowType = "weekly";
     lastQuota.secondaryRemainingPercentage = 65.0;
-    lastQuota.secondaryWindowResetAt = 1776816000;
+    lastQuota.secondaryWindowResetAt = std::time(nullptr) + 86400;
     model.providers.back().state = ProviderState::Stale;
 
     auto disabled = model.providers.front();
@@ -998,7 +1000,7 @@ TEST_CASE("DashboardPresenter keeps all enabled quota accounts in Overview after
     CHECK(activityBounds.top < statusBounds.top);
 
     SendMessageW(viewport, WM_VSCROLL, SB_BOTTOM, 0);
-    CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"Quota unavailable") != nullptr);
+    CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"Kimi Code") == nullptr);
     CHECK(FindWindowExW(viewport, nullptr, L"STATIC", L"ChatGPT / Codex / openai.disabled") == nullptr);
 
     const auto summaries = presenter.getUsageProgressSummariesForTesting();
@@ -1790,29 +1792,151 @@ TEST_CASE("DashboardPresenter rejects a second manual HTML export request withou
     presenter.shutdown();
 }
 
-TEST_CASE("Dashboard setup opens provider settings without enabling collection", "[dashboard_presenter][setup]") {
+TEST_CASE("Overview omits setup and collapses an empty quota section", "[dashboard_presenter][setup]") {
     DashboardPresenter presenter;
     REQUIRE(presenter.init());
-    const HWND dashboard = FindWindowW(L"JiStatsDashboardWindow", nullptr);
+    const auto dashboard = FindWindowW(L"JiStatsDashboardWindow", nullptr);
     REQUIRE(dashboard);
-    const HWND viewport = FindWindowExW(dashboard, nullptr, L"JiStatsDashboardViewport", nullptr);
+    const auto viewport = FindWindowExW(dashboard, nullptr, L"JiStatsDashboardViewport", nullptr);
     REQUIRE(viewport);
-    const HWND chart = FindWindowExW(viewport, nullptr, L"JistatsCodexChart", nullptr);
-    REQUIRE(chart);
-    REQUIRE(waitForCondition([&] { return IsWindowVisible(dashboard); }));
-    CHECK_FALSE(IsWindowVisible(chart));
-    const HWND kimi = FindWindowExW(viewport, nullptr, L"Button", L"Kimi Code");
-    REQUIRE(kimi);
-    REQUIRE(IsWindowVisible(kimi));
-    SendMessageW(kimi, BM_CLICK, 0, 0);
-    const HWND settings = FindWindowW(L"JiStatsPreferencesWindow", nullptr);
-    REQUIRE(settings);
-    CHECK(IsWindowVisible(GetDlgItem(settingsPage(settings), 1117)));
-    CHECK_FALSE(presenter.getViewModel().preferences.kimiCodeEnabled);
-    auto model = makeQuotaViewModel();
-    model.analysis.codexThroughput.hasData = true;
-    presenter.updateViewModel(model);
-    REQUIRE(waitForCondition([&] { return !IsWindowVisible(kimi) && IsWindowVisible(chart); }));
+    const auto group = FindWindowExW(viewport, nullptr, L"STATIC", L"Subscription quota");
+    const auto activity = FindWindowExW(viewport, nullptr, L"STATIC", L"Recorded activity");
+    const auto status = FindWindowExW(viewport, nullptr, L"STATIC", L"System status");
+    REQUIRE(group);
+    REQUIRE(activity);
+    REQUIRE(status);
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(status) && !IsWindowVisible(group); }));
+    // The two offline actions are the only buttons in the Overview viewport.
+    for (HWND button = nullptr; (button = FindWindowExW(viewport, button, L"Button", nullptr));) {
+        const int id = GetDlgCtrlID(button);
+        CHECK((id == 1011 || id == 1012));
+    }
+    RECT emptyTop{};
+    REQUIRE(GetWindowRect(status, &emptyTop));
+
+    auto mixed = makeQuotaViewModel();
+    auto unconfigured = makeKimiLocalRuntimeViewModel();
+    mixed.providers.insert(mixed.providers.begin(), unconfigured.providers.front());
+    mixed.preferences.kimiCodeEnabled = true;
+    mixed.preferences.claudeCodeEnabled = true;
+    mixed.providers[1].quotas.front().remainingPercentage = 0;
+    presenter.updateViewModel(mixed);
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(group) && IsWindowVisible(GetDlgItem(viewport, 1201)); }));
+    CHECK_FALSE(IsWindowVisible(GetDlgItem(viewport, 1202)));
+    CHECK_FALSE(FindWindowExW(viewport, nullptr, L"STATIC", L"Kimi Code"));
+    CHECK_FALSE(FindWindowExW(viewport, nullptr, L"STATIC", L"Claude Code"));
+    const auto summaries = presenter.getUsageProgressSummariesForTesting();
+    REQUIRE_FALSE(summaries.empty());
+    CHECK(summaries.front().percentage == 0);
+    presenter.updateViewModel(unconfigured);
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(activity) && !IsWindowVisible(group); }));
+    CHECK_FALSE(IsWindowVisible(GetDlgItem(viewport, 1200)));
+    RECT activityTop{};
+    REQUIRE(GetWindowRect(activity, &activityTop));
+    CHECK(activityTop.top == emptyTop.top);
     presenter.updateViewModel({});
-    REQUIRE(waitForCondition([&] { return IsWindowVisible(kimi) && !IsWindowVisible(chart); }));
+    REQUIRE(waitForCondition([&] { return !IsWindowVisible(activity) && !IsWindowVisible(group); }));
+}
+
+TEST_CASE("Overview expires each quota window while the displayed model stays unchanged",
+          "[dashboard_presenter][expiry]") {
+    DashboardPresenter presenter;
+    REQUIRE(presenter.init());
+    const auto dashboard = FindWindowW(L"JiStatsDashboardWindow", nullptr);
+    REQUIRE(dashboard);
+    REQUIRE(SetWindowPos(dashboard, nullptr, 0, 0, 1080, 720, SWP_NOMOVE | SWP_NOZORDER));
+    const auto viewport = FindWindowExW(dashboard, nullptr, L"JiStatsDashboardViewport", nullptr);
+    REQUIRE(viewport);
+    auto model = makeQuotaViewModel();
+    auto& quota = model.providers.front().quotas.front();
+    quota.windowResetAt = std::time(nullptr) + 2;
+    quota.secondaryWindowResetAt = quota.windowResetAt - 3;
+    presenter.updateViewModel(model);
+    const auto caption = [&] {
+        wchar_t value[2048]{};
+        GetDlgItemTextW(viewport, 1200, value, 2048);
+        return std::wstring(value);
+    };
+    REQUIRE(waitForCondition([&] { return caption().find(L"75% remaining") != std::wstring::npos; }));
+    CHECK(caption().find(L"62% last reading") != std::wstring::npos);
+    const auto bar = GetDlgItem(viewport, 1200);
+    const auto status = GetWindow(bar, GW_HWNDPREV);
+    REQUIRE(status);
+    wchar_t text[256]{};
+    REQUIRE(GetWindowTextW(status, text, 256));
+    REQUIRE(std::wstring(text).find(L"Updated ") == 0);
+    RECT left{}, right{};
+    REQUIRE(GetWindowRect(status, &left));
+    REQUIRE(GetWindowRect(bar, &right));
+    CHECK(left.right <= right.left);
+    REQUIRE(waitForCondition([&] { return caption().find(L"75% last reading") != std::wstring::npos; },
+                             std::chrono::seconds(5)));
+    CHECK(caption().find(L"remaining") == std::wstring::npos);
+    CHECK(caption().find(L"Reset passed") != std::wstring::npos);
+    presenter.shutdown();
+}
+
+TEST_CASE("Quota captions and the Claude command are available without Overview setup prompts",
+          "[dashboard_presenter][setup]") {
+    DashboardPresenter presenter;
+    REQUIRE(presenter.init());
+    auto model = makeQuotaViewModel();
+    model.preferences.claudeCodeEnabled = true;
+    model.preferences.openaiSubscriptionTrackingEnabled = true;
+    auto& quota = model.providers.front().quotas.front();
+    quota.providerSurface = "openai_subscription_codex_local";
+    quota.windowResetAt = std::time(nullptr) + 7200;
+    quota.windowStart = quota.windowResetAt - 18000;
+    presenter.updateViewModel(model);
+    const auto dashboard = FindWindowW(L"JiStatsDashboardWindow", nullptr);
+    REQUIRE(dashboard);
+    const auto viewport = FindWindowExW(dashboard, nullptr, L"JiStatsDashboardViewport", nullptr);
+    REQUIRE(viewport);
+    REQUIRE(waitForCondition([&] { return IsWindowVisible(GetDlgItem(viewport, 1200)); }));
+    const auto first = GetDlgItem(viewport, 1200);
+    REQUIRE(first);
+    wchar_t caption[2048]{};
+    REQUIRE(GetWindowTextW(first, caption, 2048) > 0);
+    CHECK(std::wstring(caption).find(L"5-hour") != std::wstring::npos);
+    CHECK(std::wstring(caption).find(L"Resets in 2h 0m") != std::wstring::npos);
+    std::tm local{};
+    REQUIRE(localtime_s(&local, &quota.windowResetAt) == 0);
+    SYSTEMTIME reset{};
+    reset.wYear = static_cast<WORD>(local.tm_year + 1900);
+    reset.wMonth = static_cast<WORD>(local.tm_mon + 1);
+    reset.wDay = static_cast<WORD>(local.tm_mday);
+    reset.wHour = static_cast<WORD>(local.tm_hour);
+    reset.wMinute = static_cast<WORD>(local.tm_min);
+    wchar_t date[128]{}, time[128]{};
+    REQUIRE(GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &reset, nullptr, date, 128, nullptr));
+    REQUIRE(GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &reset, nullptr, time, 128));
+    CHECK(std::wstring(caption).find(std::wstring(L"(resets ") + date + L" " + time + L")") != std::wstring::npos);
+    REQUIRE(presenter.dispatchShellCommandForTesting(DashboardShellCommand::FileSettings));
+    REQUIRE(waitForCondition([&] { return presenter.isShellDialogOpenForTesting(DashboardShellDialog::Preferences); }));
+    REQUIRE(presenter.selectPreferencesTabForTesting(3));
+    const auto settings = FindWindowW(L"JiStatsPreferencesWindow", nullptr);
+    REQUIRE(settings);
+    const auto entry = GetDlgItem(settingsPage(settings), 1125);
+    REQUIRE(entry);
+    CHECK(IsWindowVisible(entry));
+    CHECK((GetWindowLongPtrW(entry, GWL_STYLE) & ES_READONLY) != 0);
+    wchar_t command[32768]{};
+    REQUIRE(GetWindowTextW(entry, command, 32768) > 0);
+    // Validate the property as a user would paste it into an existing settings object.
+    JsonValue config;
+    REQUIRE(JsonParser::parse("{" + std::filesystem::path(command).u8string() + "}", config));
+    const auto* statusLine = config.getMember("statusLine");
+    REQUIRE(statusLine);
+    const auto* value = statusLine->getMember("command");
+    REQUIRE(value);
+    REQUIRE(value->isString());
+    const auto& line = value->getString();
+    std::wstring executable(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    REQUIRE(length > 0);
+    REQUIRE(length < executable.size());
+    executable.resize(length);
+    CHECK(line == "\"" + std::filesystem::path(executable).generic_u8string() + "\" --claude-statusline");
+    CHECK(presenter.getViewModel().preferences.claudeCodeEnabled);
+    presenter.shutdown();
 }

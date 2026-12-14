@@ -317,6 +317,7 @@ TEST_CASE("MiniMax adapter does not fall back to legacy API keys when an active 
 
     const QuotaResponse quota = adapter.fetchQuota();
     REQUIRE_FALSE(quota.success);
+    CHECK_FALSE(quota.unavailable);
     CHECK(quota.providerSurface == "minimax_subscription_token_plan");
     CHECK(quota.error.find("Credential not found: JiStats/minimax/subscription/token_plan/token_plan.default")
         != std::string::npos);
@@ -601,4 +602,12 @@ TEST_CASE("MiniMax adapter getCapabilities returns expected list", "[minimax]") 
     }
     REQUIRE(foundQuota);
     REQUIRE(foundUsage);
+}
+
+TEST_CASE("An unconfigured MiniMax subscription needs setup without a network outage", "[minimax][credentials]") {
+    MiniMaxAdapter adapter;
+    const auto response = adapter.fetchQuota();
+    CHECK_FALSE(response.success);
+    CHECK(response.unavailable);
+    CHECK_FALSE(response.error.empty());
 }

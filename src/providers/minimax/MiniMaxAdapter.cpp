@@ -576,6 +576,8 @@ QuotaResponse MiniMaxAdapter::fetchQuota() {
     std::string tokenError;
     const auto bearerToken = pImpl->resolveBearerToken(profile, tokenError);
     if (!bearerToken.has_value()) {
+        // A configured profile whose credential cannot be read is a failure.
+        response.unavailable = !Impl::hasSubscriptionProfile(profile);
         response.error = tokenError;
         return response;
     }

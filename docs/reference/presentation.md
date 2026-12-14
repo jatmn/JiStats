@@ -2,9 +2,11 @@
 
 ## Dashboard and tray
 
-When tracking is off, choose a provider to open its settings or import an extracted ChatGPT history file. Opening settings leaves all tracking choices unchanged.
+Set up providers in **Settings**. Import extracted ChatGPT history from the **File** menu.
 
-**Overview** starts with subscription quota for all enabled accounts. Each row shows the percentage remaining for each available window, its local reset time, and when the quota reading was last updated. Paired windows have separate tracks. Stale and offline accounts keep their last known values alongside their current status. If a provider gives no usable reading, its row says **Quota unavailable**. For Kimi, this includes enabling tracking without quota credentials. Hover over a row for provenance, confidence, and supporting counts.
+**Overview** shows remaining allowances first. Each window has its own percentage, bar and countdown. Hover for the exact local reset time, source, confidence and supporting counts. A grey bar marked **last reading** means the reset has passed and the next reading has yet to arrive. Check the account status and update time before relying on a stale or offline reading.
+
+Only enabled accounts with a reported or retained balance appear in the quota section. Zero remaining is a valid reading. If no balances are available, the whole section disappears. Recorded activity and system status move up to fill the space. Check **Provider Details** for connection status.
 
 The **History** button opens or brings forward the History window. **Settings** opens provider and application preferences. Both stay available while scrolling. **Provider Details** shows used percentages, supporting quota counts, and source information. Selecting a row remembers the account in that table. Use Left and Right to switch views when the tabs have focus. The tray stays available while the dashboard is closed and carries runtime status and offline actions.
 

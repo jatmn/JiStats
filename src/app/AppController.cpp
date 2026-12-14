@@ -3696,11 +3696,21 @@ DashboardViewModel buildDashboardViewModelFromMirror(std::time_t now, MirrorEngi
 
 #endif // JISTATS_ENABLE_TEST_HOOKS
 
+bool hasRuntimeReading(const DashboardViewModel& model, const std::string& key, const std::string& surface) {
+    for (const auto& provider : model.providers) {
+        if (!provider.isEnabled || provider.providerKey != key || provider.accountId != runtimeTrackingAccountKey(key))
+            continue;
+        const auto& quotas = provider.lastKnownQuota ? provider.lastKnownQuota->quotas : provider.quotas;
+        return std::any_of(quotas.begin(), quotas.end(),
+                           [&](const QuotaInfo& quota) { return quota.providerSurface == surface && quota.limit > 0; });
+    }
+    return false;
+}
+
 // Provider-fed data path: builds DashboardViewModel from ProviderManager data
 DashboardViewModel buildDashboardViewModelFromResolvedProviderData(
-    std::time_t now,
-    const std::vector<std::shared_ptr<IProviderAdapter>>& providers,
-    const std::vector<QuotaResponse>& quotaResponses) {
+    std::time_t now, const std::vector<std::shared_ptr<IProviderAdapter>>& providers,
+    const std::vector<QuotaResponse>& quotaResponses, const DashboardViewModel* previous = nullptr) {
     DashboardViewModel viewModel;
     viewModel.appVersion = kJiStatsAppVersion;
     viewModel.lastUpdateTime = formatTimeUtc(now);
@@ -3722,7 +3732,13 @@ DashboardViewModel buildDashboardViewModelFromResolvedProviderData(
         if (quotaIndex < quotaResponses.size()) {
             const auto& quota = quotaResponses[quotaIndex];
             status.quotaSource = quota.providerSurface;
-            const bool missingLocalPrerequisite = isKnownLocalAvailabilityError(status.providerKey, quota.error);
+            // A missing stats cache is normal on a new profile. After a Claude balance
+            // has been seen, keep the provider so offline retention can carry it forward.
+            const bool lostClaude =
+                status.providerKey == "claude_code" && !quota.success && previous &&
+                hasRuntimeReading(*previous, status.providerKey, ClaudeCodeAdapter::subscriptionSurface);
+            const bool missingLocalPrerequisite =
+                !lostClaude && isKnownLocalAvailabilityError(status.providerKey, quota.error);
             if (missingLocalPrerequisite || shouldTreatAsSuppressedLocalKimiQuota(status.providerKey, quota)) {
                 if (status.providerKey == "kimi") {
                     status.state = ProviderState::Sample;
@@ -3734,7 +3750,7 @@ DashboardViewModel buildDashboardViewModelFromResolvedProviderData(
                 continue;
             }
 
-            status.state = determineProviderState(quota, now);
+            status.state = lostClaude ? ProviderState::Offline : determineProviderState(quota, now);
             if (quota.unavailable || (!quota.success && quota.providerSurface == "openai_subscription_codex_account")) {
                 status.detectionMessage = quota.error;
             }
@@ -3855,6 +3871,7 @@ public:
         // Remember the original cache key so revocation never needs to read provider configuration again.
         std::map<std::string, std::string> directThrottleKeys;
         bool deferNewSubscriptions = false;
+        DashboardViewModel* previous = nullptr;
     };
 
     struct StagedConnectivity {
@@ -4335,6 +4352,24 @@ public:
                (failedInteractionPreferences && !isProviderTrackingEnabled(*failedInteractionPreferences, providerKey));
     }
 
+    void restoreLocalCodexReading(DashboardViewModel& prior, std::time_t now) {
+        // A disabled provider has no dashboard row. Reuse startup's source filtering
+        // once on re-enable, without mixing in account-API or imported readings.
+        const auto runtime = [](const ProviderStatus& p) {
+            return p.providerKey == "openai" && p.accountId == runtimeTrackingAccountKey("openai");
+        };
+        if (!storageAvailable || std::any_of(prior.providers.begin(), prior.providers.end(), runtime))
+            return;
+        DashboardPreferences local{};
+        local.openaiSubscriptionTrackingEnabled = true;
+        if (auto saved = buildDashboardViewModelFromPersistedQuotaSnapshots(now, storageService, local, false)) {
+            const auto found = std::find_if(saved->providers.begin(), saved->providers.end(), runtime);
+            if (found != saved->providers.end() &&
+                hasRuntimeReading(*saved, "openai", "openai_subscription_codex_local"))
+                prior.providers.push_back(std::move(*found));
+        }
+    }
+
     std::vector<QuotaResponse> fetchQuotaResponses(std::vector<std::shared_ptr<IProviderAdapter>>& providers,
                                                    std::time_t now, QuotaRefresh& refresh) {
         std::uint64_t startedAt;
@@ -4367,8 +4402,16 @@ public:
         for (size_t index = responses.size(); index-- > 0;) {
             const auto& provider = providers[index];
             const auto key = provider->getProviderKey();
-            if (!exitRequested.load() && !hasProviderOptOutInProgress(key, startedAt))
+            if (!exitRequested.load() && !hasProviderOptOutInProgress(key, startedAt)) {
+                auto& response = responses[index];
+                if (key == "openai" && !response.success && refresh.previous &&
+                    (response.unavailable || response.providerSurface == "openai_subscription_codex_local")) {
+                    restoreLocalCodexReading(*refresh.previous, now);
+                    if (hasRuntimeReading(*refresh.previous, key, "openai_subscription_codex_local"))
+                        response.unavailable = false;
+                }
                 continue;
+            }
             const auto cached = refresh.directThrottleKeys.find(key);
             if (cached != refresh.directThrottleKeys.end()) {
                 directApiQuotaPollStates.erase(cached->second);
@@ -7170,7 +7213,7 @@ public:
             const auto quotaResponses = fetchQuotaResponses(providers, now, refresh);
             persistQuotaSnapshots(providers, quotaResponses, now);
             DashboardViewModel viewModel =
-                buildDashboardViewModelFromResolvedProviderData(now, providers, quotaResponses);
+                buildDashboardViewModelFromResolvedProviderData(now, providers, quotaResponses, refresh.previous);
             applyMiniMaxCredentialProfiles(viewModel);
             applyProviderDiscoveryStatusToViewModel(viewModel);
             return viewModel;
@@ -7184,7 +7227,7 @@ public:
         const auto quotaResponses = fetchQuotaResponses(providers, now, refresh);
         persistQuotaSnapshots(providers, quotaResponses, now);
         DashboardViewModel viewModel =
-            buildDashboardViewModelFromResolvedProviderData(now, providers, quotaResponses);
+            buildDashboardViewModelFromResolvedProviderData(now, providers, quotaResponses, refresh.previous);
         applyMiniMaxCredentialProfiles(viewModel);
         applyProviderDiscoveryStatusToViewModel(viewModel);
         return viewModel;
@@ -7387,6 +7430,7 @@ public:
             importEnabledLocalProviderActivity(preferences);
         }
         QuotaRefresh refresh{++quotaRefreshGeneration, {}, {}};
+        refresh.previous = &currentViewModel;
         DashboardViewModel viewModel = buildDashboardViewModel(now, refresh);
         if (exitRequested.load()) {
             return preferences;

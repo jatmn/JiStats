@@ -746,6 +746,8 @@ QuotaResponse OpenAIAdapter::fetchQuota() {
     const CodexRateLimitSnapshot snapshot = readLatestRolloutQuota(rolloutDirectory, &pImpl->rolloutQuotaCache);
     if (!snapshot.success) {
         q.success = false;
+        q.providerSurface = "openai_subscription_codex_local";
+        q.unavailable = snapshot.missingRollouts;
         q.error = snapshot.error;
         q.snapshotTime = std::time(nullptr);
         q.rawResponse = snapshot.rawResponse;
@@ -893,11 +895,14 @@ CodexRateLimitSnapshot readLatestRolloutQuota(const std::string& directoryPath, 
 
     std::error_code ec;
     const std::filesystem::path root(directoryPath);
-    if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
+    const bool exists = std::filesystem::exists(root, ec);
+    if (!exists || !std::filesystem::is_directory(root, ec)) {
         if (cache != nullptr) {
             cache->clear();
         }
-        latestSnapshot.error = "Codex rollout directory does not exist";
+        latestSnapshot.missingRollouts = !exists && !ec;
+        latestSnapshot.error = latestSnapshot.missingRollouts ? "Codex rollout directory does not exist"
+                                                              : "Cannot access the Codex rollout directory";
         return latestSnapshot;
     }
 
@@ -906,25 +911,8 @@ CodexRateLimitSnapshot readLatestRolloutQuota(const std::string& directoryPath, 
     std::string lastFailureError;
     std::string lastFailurePath;
 
-    for (std::filesystem::recursive_directory_iterator it(
-             root,
-             std::filesystem::directory_options::skip_permission_denied,
-             ec),
-         end;
-         it != end;
-         it.increment(ec)) {
-        if (ec) {
-            ec.clear();
-            continue;
-        }
-
-        if (!OpenAIAdapter::isRolloutFilePath(it->path()) || !it->is_regular_file(ec) || ec) {
-            ec.clear();
-            continue;
-        }
-
+    const auto readFile = [&](const std::filesystem::path& path) {
         ++rolloutFileCount;
-        const auto& path = it->path();
         CodexRateLimitSnapshot parsed;
         const CodexRateLimitSnapshot* candidate = &parsed;
         std::optional<std::size_t> bytesRead;
@@ -948,13 +936,34 @@ CodexRateLimitSnapshot readLatestRolloutQuota(const std::string& directoryPath, 
         if (!candidate->success) {
             ++failedSnapshotCount;
             lastFailureError = candidate->error;
-            lastFailurePath = it->path().filename().string();
-            continue;
+            lastFailurePath = path.filename().string();
+            return;
         }
 
         if (shouldReplaceCodexSnapshot(*candidate, latestSnapshot)) {
             latestSnapshot = *candidate;
         }
+    };
+
+    // A denied subtree must neither look empty nor prevent reading its siblings.
+    bool accessFailed = false;
+    std::vector<std::filesystem::path> directories{root};
+    while (!directories.empty()) {
+        const auto directory = std::move(directories.back());
+        directories.pop_back();
+        for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code entryError;
+            if (it->is_directory(entryError)) {
+                if (!it->is_symlink(entryError) && !entryError)
+                    directories.push_back(it->path());
+            } else if (!entryError && OpenAIAdapter::isRolloutFilePath(it->path()) && it->is_regular_file(entryError)) {
+                readFile(it->path());
+            }
+            if (entryError)
+                accessFailed = true;
+        }
+        if (ec)
+            accessFailed = true;
     }
 
     if (cache != nullptr) {
@@ -970,7 +979,9 @@ CodexRateLimitSnapshot readLatestRolloutQuota(const std::string& directoryPath, 
 
     if (!latestSnapshot.success) {
         if (rolloutFileCount == 0) {
-            latestSnapshot.error = "No Codex rollout files were found in the directory";
+            latestSnapshot.missingRollouts = !accessFailed;
+            latestSnapshot.error = accessFailed ? "Cannot access the Codex rollout directory"
+                                                : "No Codex rollout files were found in the directory";
         } else if (failedSnapshotCount > 0) {
             latestSnapshot.error =
                 "Codex rollout files were found, but none contained a supported rate-limit snapshot";
