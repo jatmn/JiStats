@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <ctime>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <vector>
@@ -164,8 +165,9 @@ CodexLocalUsageImportResult CodexLocalUsageImporter::importFromSource(const std:
     std::time_t minEventTime = 0;
     std::time_t maxEventTime = 0;
 
+    std::map<std::string, std::pair<int, int>> bindings;
     for (const auto& row : readResult.threads) {
-        if (row.threadId.empty() || row.modelProvider.empty() || row.model.empty() || row.tokensUsed <= 0) {
+        if (row.threadId.empty() || row.modelProvider.empty() || row.model.empty() || row.tokensUsed < 0) {
             ++result.skippedRows;
             continue;
         }
@@ -175,27 +177,44 @@ CodexLocalUsageImportResult CodexLocalUsageImporter::importFromSource(const std:
             ++result.skippedRows;
             continue;
         }
-        const auto providerId = findProviderId(storage_, *providerKey);
-        const auto accountId = providerId ? ensureLocalCodexAccount(storage_, *providerId, *providerKey) : std::nullopt;
-        if (!accountId) {
-            // A failed account write can cause SQLite to roll back the entire import.
-            result.error = "Could not bind a Codex thread to its local account";
-            return result;
-        }
-
         auto existing =
             sourceBaselineEstablished ? storage_.getCodexThreadImportState(sourceId, row.threadId) : std::nullopt;
         if (!storage_.getLastError().empty()) {
             result.error = storage_.getLastError();
             return result;
         }
+        // A different instance may commit a newer source snapshot while this
+        // scan waits for the write transaction. Never replay that older counter.
+        if (existing && row.updatedAtMs < existing->lastSeenUpdatedAtMs) {
+            ++result.skippedRows;
+            continue;
+        }
+        auto binding = bindings.find(*providerKey);
+        if (binding == bindings.end()) {
+            const auto providerId = findProviderId(storage_, *providerKey);
+            const auto accountId =
+                providerId ? ensureLocalCodexAccount(storage_, *providerId, *providerKey) : std::nullopt;
+            if (!accountId) {
+                // A failed account write can cause SQLite to roll back the entire import.
+                result.error = "Could not bind a Codex thread to its local account";
+                return result;
+            }
+            binding = bindings.emplace(*providerKey, std::make_pair(*providerId, *accountId)).first;
+        }
+        const auto [providerId, accountId] = binding->second;
+
         PersistedCodexThreadImportState state;
         if (existing.has_value()) {
+            // Source last_read_utc records the scan. An unchanged thread needs no new checkpoint.
+            if (existing->lastImportedTokensUsed == row.tokensUsed && existing->lastSeenTokensUsed == row.tokensUsed &&
+                existing->lastSeenUpdatedAtMs == row.updatedAtMs && existing->firstSeenCreatedAtMs == row.createdAtMs &&
+                existing->modelProvider == row.modelProvider && existing->modelKey == row.model &&
+                existing->reasoningEffort == row.reasoningEffort)
+                continue;
             state = *existing;
         } else {
-            const bool importAsNewDelta =
-                sourceBaselineEstablished &&
-                isThreadObservedAfterSourceBaseline(row, sourceBaselineAt);
+            const bool importAsNewDelta = row.tokensUsed > 0 && sourceBaselineEstablished &&
+                                          isThreadObservedAfterSourceBaseline(row, sourceBaselineAt);
             state.sourceId = sourceId;
             state.threadId = row.threadId;
             state.modelProvider = row.modelProvider;
@@ -212,8 +231,8 @@ CodexLocalUsageImportResult CodexLocalUsageImporter::importFromSource(const std:
             if (importAsNewDelta) {
                 const std::time_t eventTime = eventTimeFromUpdatedAtMs(row.updatedAtMs, now);
                 PersistedUsageEvent event;
-                event.providerId = *providerId;
-                event.accountId = *accountId;
+                event.providerId = providerId;
+                event.accountId = accountId;
                 event.eventTime = eventTime;
                 event.sourceType = "codex_local_sqlite";
                 event.sourceRunId = buildRunId(sourceId, row.threadId, row.updatedAtMs);
@@ -249,8 +268,8 @@ CodexLocalUsageImportResult CodexLocalUsageImporter::importFromSource(const std:
             const std::time_t eventTime = eventTimeFromUpdatedAtMs(row.updatedAtMs, now);
 
             PersistedUsageEvent event;
-            event.providerId = *providerId;
-            event.accountId = *accountId;
+            event.providerId = providerId;
+            event.accountId = accountId;
             event.eventTime = eventTime;
             event.sourceType = "codex_local_sqlite";
             event.sourceRunId = buildRunId(sourceId, row.threadId, row.updatedAtMs);

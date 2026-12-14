@@ -1,7 +1,9 @@
 #pragma once
 
 #include "providers/IProviderAdapter.hpp"
+#include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <memory>
 #include <optional>
@@ -9,6 +11,10 @@
 namespace JiStats {
 
 class StorageService;
+
+inline bool isCodexQuotaSurface(std::string_view surface) {
+    return surface == "openai_subscription_codex_local" || surface == "openai_subscription_codex_account";
+}
 
 struct CodexRateLimitBucket {
     std::string bucketKey;
@@ -71,6 +77,7 @@ public:
         return false;
     }
     QuotaResponse fetchQuota() override;
+    bool hasDirectQuotaApiConfigured() const override;
     bool validateCredentials() override;
     std::vector<Capability> getCapabilities() override;
     std::string getProviderKey() const override;
@@ -92,8 +99,9 @@ public:
     static bool persistCodexTokenUsageSnapshots(StorageService& storage, int providerId, int accountId,
                                                 const CodexTokenUsageBatch& batch);
     static std::string resolveCodexRolloutDirectory();
+    static bool isRolloutFilePath(const std::filesystem::path& path);
 
-private:
+  private:
     struct Impl;
     std::unique_ptr<Impl> pImpl;
 };

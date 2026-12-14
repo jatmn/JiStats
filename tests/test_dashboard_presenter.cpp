@@ -915,6 +915,28 @@ TEST_CASE("DashboardPresenter persists provider snapshot selection through the p
     presenter.shutdown();
 }
 
+TEST_CASE("Provider Details keeps the Codex failure beside the last account reading", "[dashboard_presenter][codex]") {
+    DashboardPresenter presenter;
+    auto model = makeQuotaViewModel();
+    auto& provider = model.providers.front();
+    provider.state = ProviderState::Offline;
+    provider.quotaSource = "openai_subscription_codex_account";
+    provider.detectionMessage = "Codex timed out";
+    provider.quotas.front().providerSurface = provider.quotaSource;
+    provider.lastKnownQuota.emplace();
+    provider.lastKnownQuota->quotas = std::move(provider.quotas);
+    provider.lastKnownQuota->lastSyncTime = provider.lastSyncTime;
+    presenter.updateViewModel(model);
+    const auto values = presenter.getProviderQuotaLastSyncValuesForTesting();
+    REQUIRE(values.size() >= 2);
+    CHECK(values.front().find("Codex timed out") == 0);
+    CHECK(values.front().find("(Codex account)") != std::string::npos);
+    provider.lastKnownQuota.reset();
+    provider.quotas.clear();
+    presenter.updateViewModel(model);
+    CHECK(presenter.getProviderQuotaLastSyncValuesForTesting().at(0) == "Codex timed out");
+}
+
 TEST_CASE("DashboardPresenter keeps all enabled quota accounts in Overview after restoring a detail selection",
           "[dashboard_presenter][selection]") {
     DashboardPresenter presenter;
