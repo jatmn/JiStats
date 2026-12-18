@@ -4,7 +4,7 @@ Record completed work, the revision and evidence, and any remaining verification
 
 ## Handoffs
 
-- Pullfrog JavaScript checks now use the Bun 1.5.0 release pinned in [package.json](../package.json) for installation and verification. On Linux from `08ca931`, the frozen install, lint, formatting, type checks and ten authorization tests passed. The same ten tests passed under Node, the runtime used by GitHub Actions. Both portable CTest targets passed. No Windows code changed.
+- Pullfrog JavaScript checks now use the Bun 1.5.0 release pinned in [package.json](../package.json) for installation and verification. On Linux at `0371e32`, the frozen install, lint, formatting, type checks and ten authorization tests passed. The same ten tests passed under Node, the runtime used by GitHub Actions. Both portable CTest targets passed. No Windows code changed.
 
 - Codex can [check account limits](providers/openai.md#read-account-limits-without-a-recent-session) through an explicitly selected CLI. A synthetic stdio peer under Wine exercised split responses, notifications, errors, oversized output and timeout. The account check has its own source in history and reports. Startup and partial refreshes also preserve compatible Kimi and Cursor windows with their original observation times. No live account was used. The watcher and parser share session discovery. A bundled SQLite replay now preserves the 40 tokens after an observed reset to zero. The original importer counted 25 of 65 tokens. Older scans cannot overwrite newer checkpoints. Opting out while an account check runs discards the pending result. Windows 11 performance remains unmeasured. Native desktop and live provider signoff remain open.
 

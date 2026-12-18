@@ -85,7 +85,7 @@ For full-tree formatting and static analysis on Windows, install `mingw-w64-ucrt
 
 ## JavaScript checks
 
-Use the Bun version in [package.json](../../package.json). Run `bun install --frozen-lockfile`, `bash scripts/check_js_ci.sh` and `node --test scripts/pullfrog-*.test.mjs` from the repository root.
+Use the Bun version in [package.json](../../package.json). For Bun 1.5.0, install with `npm install --global bun@1.5.0` and verify `bun --version`. The check script rejects a different version on PATH. Run `bun install --frozen-lockfile`, `bash scripts/check_js_ci.sh` and `node --test scripts/pullfrog-*.test.mjs` from the repository root.
 
 The [Pullfrog checks workflow](../../.github/workflows/pullfrog-checks.yml) runs pinned Bun lint, formatting, type checking and tests, then runs the authorization tests under Node. It reports failures in the advisory `Pullfrog authorization tests` check. The required merge check on `main` is `CI passed`.
 

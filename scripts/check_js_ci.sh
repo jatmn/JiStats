@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+if ! command -v bun >/dev/null; then
+    echo "Install the Bun release pinned in package.json (see docs/validation/testing.md)." >&2
+    exit 1
+fi
+pin=$(bun --no-install -p 'require("./package.json").packageManager')
+actual=$(bun --version)
+if [[ "bun@$actual" != "$pin" ]]; then
+    echo "Expected $pin from package.json, found bun@$actual on PATH." >&2
+    exit 1
+fi
 logs=$(mktemp -d)
 trap 'rm -rf -- "$logs"' EXIT
 
