@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-bun="$PWD/node_modules/.bin/bun"
 logs=$(mktemp -d)
 trap 'rm -rf -- "$logs"' EXIT
 
 check() {
     local name=$1 limit=$2 start=$EPOCHREALTIME status=0
     shift 2
-    "$bun" "$@" || status=$?
+    bun "$@" || status=$?
     awk -v start="$start" -v end="$EPOCHREALTIME" -v limit="$limit" -v name="$name" 'BEGIN {
         elapsed = end - start
         printf "%s: %.3fs (target < %ss)%s\n", name, elapsed, limit, (elapsed >= limit ? " [over target]" : "")
